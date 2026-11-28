@@ -114,8 +114,8 @@ fn mounts_evt_and_queries_it() {
     assert_eq!(reader.channels().unwrap(), vec!["Application".to_string()]);
     let mut iter = reader.query_all().unwrap();
     let record = iter.next().unwrap().expect("one record");
-    assert_eq!(record.event_id, 4625);
-    assert_eq!(record.provider, "App");
+    assert_eq!(record.event_id, Some(4625));
+    assert_eq!(record.provider.as_deref(), Some("App"));
     assert!(iter.next().unwrap().is_none());
 }
 

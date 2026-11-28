@@ -53,8 +53,14 @@ fn every_record_decodes_with_no_anomalies() {
     let mut seen = 0;
     while let Some(record) = iter.next().unwrap() {
         seen += 1;
-        assert_eq!(record.provider, "Microsoft-Windows-Dhcp-Client");
-        assert_eq!(record.channel, "Microsoft-Windows-Dhcp-Client/Admin");
+        assert_eq!(
+            record.provider.as_deref(),
+            Some("Microsoft-Windows-Dhcp-Client")
+        );
+        assert_eq!(
+            record.channel.as_deref(),
+            Some("Microsoft-Windows-Dhcp-Client/Admin")
+        );
         assert_eq!(record.user_sid.as_deref(), Some("S-1-5-19"));
         assert!(
             !record
@@ -88,13 +94,13 @@ fn decodes_informational_lease_events() {
 
     let first = iter.next().unwrap().expect("record 1");
     assert_eq!(first.record_id, 1);
-    assert_eq!(first.computer, "ADMINCO-ETLBRJR");
-    assert_eq!(first.level, EventLevel::Information);
+    assert_eq!(first.computer.as_deref(), Some("ADMINCO-ETLBRJR"));
+    assert_eq!(first.level(), Some(EventLevel::Information));
 
     let second = iter.next().unwrap().expect("record 2");
     assert_eq!(second.record_id, 2);
-    assert_eq!(second.computer, "CompW2019x64");
-    assert_eq!(second.level, EventLevel::Information);
+    assert_eq!(second.computer.as_deref(), Some("CompW2019x64"));
+    assert_eq!(second.level(), Some(EventLevel::Information));
 
     assert!(iter.next().unwrap().is_none());
 }
@@ -108,8 +114,11 @@ fn decodes_warning_and_error_events_with_event_data() {
         .unwrap();
     let record3 = warnings.next().unwrap().expect("record 3");
     assert_eq!(record3.record_id, 3);
-    assert_eq!(record3.computer, "CompW2019x64.cancamusa.com");
-    assert_eq!(record3.level, EventLevel::Warning);
+    assert_eq!(
+        record3.computer.as_deref(),
+        Some("CompW2019x64.cancamusa.com")
+    );
+    assert_eq!(record3.level(), Some(EventLevel::Warning));
     assert_eq!(
         field_str(&record3, "winlog.event_data.HWAddress"),
         Some("0x000063c37a46")
@@ -126,8 +135,11 @@ fn decodes_warning_and_error_events_with_event_data() {
         .unwrap();
     let record4 = errors.next().unwrap().expect("record 4");
     assert_eq!(record4.record_id, 4);
-    assert_eq!(record4.computer, "CompW2019x64.cancamusa.com");
-    assert_eq!(record4.level, EventLevel::Error);
+    assert_eq!(
+        record4.computer.as_deref(),
+        Some("CompW2019x64.cancamusa.com")
+    );
+    assert_eq!(record4.level(), Some(EventLevel::Error));
     assert_eq!(
         field_str(&record4, "winlog.event_data.HWAddress"),
         Some("0x000063c37a46")

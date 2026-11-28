@@ -18,33 +18,28 @@ use crate::evtx::xml::{XmlElement, XmlNode};
 pub fn map_event(event: &XmlElement, record_id: u64, timestamp: ForensicTimestamp) -> EventRecord {
     let system = event.child("System");
 
+    // A header field the record does not state (element missing, or empty)
+    // stays `None`: no made-up `0` event id, empty channel or default level.
     let provider = system
         .and_then(|s| s.child("Provider"))
         .and_then(|p| p.attr("Name"))
-        .unwrap_or_default()
-        .to_string();
+        .and_then(stated);
     let event_id = system
         .and_then(|s| s.child("EventID"))
         .map(|e| e.text())
-        .and_then(|t| t.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+        .and_then(|t| t.trim().parse::<u32>().ok());
     let channel = system
         .and_then(|s| s.child("Channel"))
-        .map(|e| e.text())
-        .unwrap_or_default();
+        .and_then(|e| stated(&e.text()));
     let computer = system
         .and_then(|s| s.child("Computer"))
-        .map(|e| e.text())
-        .unwrap_or_default();
-    // Windows Level values: 0 (LogAlways) has no EventLevel equivalent and
-    // conventionally renders as Information, same as an absent/unparsable
-    // Level element.
-    let level = system
+        .and_then(|e| stated(&e.text()));
+    // The Level as stored, 0 (LogAlways) included; `EventRecord::level()`
+    // maps it to an `EventLevel` where one exists.
+    let severity = system
         .and_then(|s| s.child("Level"))
         .map(|e| e.text())
-        .and_then(|t| t.trim().parse::<u8>().ok())
-        .and_then(EventLevel::from_id)
-        .unwrap_or(EventLevel::Information);
+        .and_then(|t| t.trim().parse::<u8>().ok());
     let user_sid = system
         .and_then(|s| s.child("Security"))
         .and_then(|sec| sec.attr("UserID"))
@@ -78,11 +73,17 @@ pub fn map_event(event: &XmlElement, record_id: u64, timestamp: ForensicTimestam
         timestamp,
         provider,
         channel,
-        level,
+        severity,
         computer,
         user_sid,
         data,
     }
+}
+
+/// `Some(text)` when `text` says something, `None` when it is empty or blank.
+fn stated(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn element_children(element: &XmlElement) -> impl Iterator<Item = &XmlElement> {
@@ -134,6 +135,27 @@ mod tests {
     }
 
     #[test]
+    fn leaves_out_what_the_record_does_not_state() {
+        let system = el(
+            "System",
+            vec![
+                XmlNode::Element(el("Channel", vec![XmlNode::Text("  ".to_string())])),
+                XmlNode::Element(el("Level", vec![XmlNode::Text("0".to_string())])),
+            ],
+        );
+        let event = el("Event", vec![XmlNode::Element(system)]);
+        let record = map_event(&event, 1, ForensicTimestamp::from_unix_secs(0));
+
+        assert_eq!(record.event_id, None);
+        assert_eq!(record.provider, None);
+        assert_eq!(record.channel, None);
+        assert_eq!(record.computer, None);
+        // LogAlways is kept as stored and has no well-known level.
+        assert_eq!(record.severity, Some(0));
+        assert_eq!(record.level(), None);
+    }
+
+    #[test]
     fn maps_system_and_event_data_fields() {
         let system = el(
             "System",
@@ -163,11 +185,14 @@ mod tests {
         let record = map_event(&event, 42, timestamp);
 
         assert_eq!(record.record_id, 42);
-        assert_eq!(record.event_id, 4624);
-        assert_eq!(record.channel, "Security");
-        assert_eq!(record.computer, "HOST1");
-        assert_eq!(record.level, EventLevel::Information);
-        assert_eq!(record.provider, "Microsoft-Windows-Security-Auditing");
+        assert_eq!(record.event_id, Some(4624));
+        assert_eq!(record.channel.as_deref(), Some("Security"));
+        assert_eq!(record.computer.as_deref(), Some("HOST1"));
+        assert_eq!(record.level(), Some(EventLevel::Information));
+        assert_eq!(
+            record.provider.as_deref(),
+            Some("Microsoft-Windows-Security-Auditing")
+        );
         assert_eq!(record.user_sid.as_deref(), Some("S-1-5-18"));
         assert_eq!(
             record

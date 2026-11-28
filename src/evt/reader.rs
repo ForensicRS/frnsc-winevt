@@ -39,16 +39,18 @@ fn map_record(record: EvtRecord, channel: &str) -> EventRecord {
         Field::U64(record.event_category as u64),
     );
 
+    // Every classic record has a header that states these. Legacy `.evt` stores an
+    // `EVENTLOG_*_TYPE`, not a Level, so the severity is the level that type maps to.
     let event_id = record.event_id();
-    let level = record.level();
+    let severity = record.level().id();
     EventRecord {
         record_id: record.record_number as u64,
-        event_id,
+        event_id: Some(event_id),
         timestamp: ForensicTimestamp::from_unix_secs(record.time_generated as i64),
-        provider: record.source_name,
-        channel: channel.to_string(),
-        level,
-        computer: record.computer_name,
+        provider: Some(record.source_name),
+        channel: Some(channel.to_string()),
+        severity: Some(severity),
+        computer: Some(record.computer_name),
         user_sid: record.user_sid,
         data,
     }
@@ -207,9 +209,9 @@ mod tests {
             .query(&EventLogQuery::new().with_event_ids(&[200]))
             .unwrap();
         let record = iter.next().unwrap().unwrap();
-        assert_eq!(record.event_id, 200);
+        assert_eq!(record.event_id, Some(200));
         assert_eq!(record.record_id, 2);
-        assert_eq!(record.channel, "Application");
+        assert_eq!(record.channel.as_deref(), Some("Application"));
         assert!(iter.next().unwrap().is_none());
     }
 

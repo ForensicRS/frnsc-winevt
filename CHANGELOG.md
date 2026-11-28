@@ -44,5 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Builds against forensic-rs 0.14's `EventRecord`, where `event_id`, `provider`, `channel` and
+  `computer` are `Option`s and `level` is `severity: Option<u8>`. A record that does not state a
+  header field (its `System` element lacks it or it is blank, or its BinXML did not decode) now
+  leaves it out: no `event.code` 0, no empty `event.channel`/`event.provider`/`host.name`, and
+  Level 0 (LogAlways) stays 0 instead of becoming Information. Such a record without a channel is
+  `WindowsEvents::Unknown` (was `Other("")`). Legacy `.evt` records state every header field;
+  their severity is the level their `EVENTLOG_*_TYPE` maps to.
 - `read_template_instance` now consumes an extra byte real EVTX always writes immediately after the `TOK_TEMPLATE_INSTANCE` token, before `template_id` — previously misaligned every read for the rest of the record.
 - Null-typed template substitutions (`VALUE_NULL`) now consume their declared byte span (reserved padding) instead of zero bytes — previously misaligned every substitution after them in the same record.

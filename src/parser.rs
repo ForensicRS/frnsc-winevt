@@ -47,16 +47,19 @@ const TERMINAL_SERVICES_CHANNEL: &str =
 /// `event.channel` field, so nothing here can lose what was read. Recognizes the channels the
 /// [`DEFINITIONS`] name, which is more than
 /// [`EventRecord::into_forensic_data`]'s own mapping does (it knows only the four classic
-/// channels and leaves PowerShell, Sysmon and TerminalServices as `Other`).
-fn artifact_for_channel(channel: &str) -> Artifact {
+/// channels and leaves PowerShell, Sysmon and TerminalServices as `Other`). A record that
+/// states no channel (an undecodable one, or a `System` element without it) is
+/// `WindowsEvents::Unknown`, as in that mapping.
+fn artifact_for_channel(channel: Option<&str>) -> Artifact {
     let event = match channel {
-        "Application" => WindowsEvents::Application,
-        "Security" => WindowsEvents::Security,
-        "Setup" => WindowsEvents::Setup,
-        "System" => WindowsEvents::System,
-        SYSMON_CHANNEL => WindowsEvents::Sysmon,
-        other if POWERSHELL_CHANNELS.contains(&other) => WindowsEvents::PowerShell,
-        other => WindowsEvents::Other(other.to_string()),
+        None => WindowsEvents::Unknown,
+        Some("Application") => WindowsEvents::Application,
+        Some("Security") => WindowsEvents::Security,
+        Some("Setup") => WindowsEvents::Setup,
+        Some("System") => WindowsEvents::System,
+        Some(SYSMON_CHANNEL) => WindowsEvents::Sysmon,
+        Some(other) if POWERSHELL_CHANNELS.contains(&other) => WindowsEvents::PowerShell,
+        Some(other) => WindowsEvents::Other(other.to_string()),
     };
     Artifact::from(event)
 }
@@ -325,19 +328,14 @@ fn to_forensic_data(
     record: EventRecord,
 ) -> ForensicData {
     let provenance = source.mint(acquisition, Recovery::Allocated);
-    let artifact = artifact_for_channel(&record.channel);
+    let artifact = artifact_for_channel(record.channel.as_deref());
     let mut data = ForensicData::new(host, artifact.clone(), provenance);
     // `EventRecord::into_forensic_data` owns the record -> ECS field mapping; reuse it rather
-    // than restating it here, then put back the two fields it cannot get right for a
-    // file-backed log: `artifact.host` (it has no run host and writes an empty one) and
+    // than restating it here, then put back the one field it cannot get right:
     // `artifact.name` (its channel mapping does not know the PowerShell, Sysmon and
     // TerminalServices channels — see `artifact_for_channel`). `data.artifact()` itself is
-    // already the classification above; these two keep the serialized fields agreeing with it.
-    data.extend_from(record.into_forensic_data(provenance));
-    data.insert(
-        Text::Borrowed(ARTIFACT_HOST),
-        Field::Text(Text::Owned(host.to_string())),
-    );
+    // already the classification above; this keeps the serialized field agreeing with it.
+    data.extend_from(record.into_forensic_data(host, provenance));
     data.insert(
         Text::Borrowed(ARTIFACT_NAME),
         Field::Text(Text::Owned(artifact.to_string())),
@@ -740,11 +738,11 @@ mod tests {
             "the decode failure must travel with the record"
         );
         // Nothing was invented to fill the gap: no channel was decoded, so the record falls to
-        // the un-classified artifact rather than being attributed to a channel it never named.
-        assert_eq!(
-            broken.artifact(),
-            &Artifact::from(WindowsEvents::Other(String::new()))
-        );
+        // the unknown artifact rather than being attributed to a channel it never named, and
+        // no `event.code` or `event.channel` is made up for it.
+        assert_eq!(broken.artifact(), &Artifact::from(WindowsEvents::Unknown));
+        assert_eq!(field(broken, "event.channel"), None);
+        assert_eq!(broken.field_as_u64("event.code"), None);
         assert!(
             broken.field_as_date(TIMESTAMP).is_some(),
             "the record header's own TimeCreated survived even though its BinXML did not"
@@ -798,42 +796,47 @@ mod tests {
     #[test]
     fn classifies_every_channel_the_definitions_name() {
         assert_eq!(
-            artifact_for_channel("Application"),
+            artifact_for_channel(Some("Application")),
             Artifact::from(WindowsEvents::Application)
         );
         assert_eq!(
-            artifact_for_channel("Security"),
+            artifact_for_channel(Some("Security")),
             Artifact::from(WindowsEvents::Security)
         );
         assert_eq!(
-            artifact_for_channel("System"),
+            artifact_for_channel(Some("System")),
             Artifact::from(WindowsEvents::System)
         );
         assert_eq!(
-            artifact_for_channel("Setup"),
+            artifact_for_channel(Some("Setup")),
             Artifact::from(WindowsEvents::Setup)
         );
         assert_eq!(
-            artifact_for_channel(SYSMON_CHANNEL),
+            artifact_for_channel(Some(SYSMON_CHANNEL)),
             Artifact::from(WindowsEvents::Sysmon)
         );
         for channel in POWERSHELL_CHANNELS {
             assert_eq!(
-                artifact_for_channel(channel),
+                artifact_for_channel(Some(channel)),
                 Artifact::from(WindowsEvents::PowerShell),
                 "{channel}"
             );
         }
         // An unknown channel keeps its own name rather than being forced into a variant.
         assert_eq!(
-            artifact_for_channel("Some-Vendor/Operational"),
+            artifact_for_channel(Some("Some-Vendor/Operational")),
             Artifact::from(WindowsEvents::Other("Some-Vendor/Operational".to_string()))
+        );
+        // A record that states no channel is not given one.
+        assert_eq!(
+            artifact_for_channel(None),
+            Artifact::from(WindowsEvents::Unknown)
         );
         // The declared artifact list must actually cover the TerminalServices records.
         assert!(
             EvtxParserFactory::new()
                 .descriptor()
-                .handles(&artifact_for_channel(TERMINAL_SERVICES_CHANNEL))
+                .handles(&artifact_for_channel(Some(TERMINAL_SERVICES_CHANNEL)))
         );
     }
 }

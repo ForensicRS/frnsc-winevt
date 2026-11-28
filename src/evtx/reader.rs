@@ -122,12 +122,12 @@ fn empty_record_with_decode_error(header: &EvtxRecordHeader, error: &str) -> Eve
     );
     EventRecord {
         record_id: header.record_id,
-        event_id: 0,
+        event_id: None,
         timestamp: header.timestamp(),
-        provider: String::new(),
-        channel: String::new(),
-        level: EventLevel::Information,
-        computer: String::new(),
+        provider: None,
+        channel: None,
+        severity: None,
+        computer: None,
         user_sid: None,
         data,
     }
@@ -135,10 +135,10 @@ fn empty_record_with_decode_error(header: &EvtxRecordHeader, error: &str) -> Eve
 
 impl EventLogReader for EvtxEventLogReader {
     fn channels(&self) -> ForensicResult<Vec<String>> {
-        let mut channels = Vec::new();
-        for record in &self.records {
-            if !channels.contains(&record.channel) {
-                channels.push(record.channel.clone());
+        let mut channels: Vec<String> = Vec::new();
+        for channel in self.records.iter().filter_map(|r| r.channel.as_ref()) {
+            if !channels.contains(channel) {
+                channels.push(channel.clone());
             }
         }
         Ok(channels)
@@ -149,7 +149,11 @@ impl EventLogReader for EvtxEventLogReader {
     }
 
     fn event_count(&self, channel: &str) -> ForensicResult<u64> {
-        Ok(self.records.iter().filter(|r| r.channel == channel).count() as u64)
+        Ok(self
+            .records
+            .iter()
+            .filter(|r| r.channel.as_deref() == Some(channel))
+            .count() as u64)
     }
 }
 
@@ -170,12 +174,12 @@ mod tests {
             .query(&EventLogQuery::new().with_event_ids(&[7]))
             .unwrap();
         let record = iter.next().unwrap().unwrap();
-        assert_eq!(record.event_id, 7);
+        assert_eq!(record.event_id, Some(7));
         assert_eq!(record.record_id, 1);
-        assert_eq!(record.channel, "Application");
-        assert_eq!(record.computer, "HOST");
-        assert_eq!(record.level, EventLevel::Information);
-        assert_eq!(record.provider, "P");
+        assert_eq!(record.channel.as_deref(), Some("Application"));
+        assert_eq!(record.computer.as_deref(), Some("HOST"));
+        assert_eq!(record.level(), Some(EventLevel::Information));
+        assert_eq!(record.provider.as_deref(), Some("P"));
         assert!(iter.next().unwrap().is_none());
 
         assert!(
