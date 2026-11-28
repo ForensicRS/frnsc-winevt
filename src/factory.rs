@@ -29,6 +29,10 @@ impl EvtFormatFactory {
 }
 
 impl FormatFactory for EvtFormatFactory {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn name(&self) -> &'static str {
         "evt"
     }
@@ -72,6 +76,10 @@ impl FormatFactory for EvtFormatFactory {
 pub struct EvtxFormatFactory;
 
 impl FormatFactory for EvtxFormatFactory {
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
     fn name(&self) -> &'static str {
         "evtx"
     }

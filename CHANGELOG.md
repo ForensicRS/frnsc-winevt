@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `EvtFormatFactory` and `EvtxFormatFactory` report their `version()` (the crate version), so a run
+  manifest names the exact event-log factories that mounted its evidence (forensic-rs ADR-0004).
 - `parser::EvtxParserFactory` (re-exported as `frnsc_winevt::EvtxParserFactory`) — an
   `ArtifactParserFactory` that locates every Windows XML Event Log in the evidence through the
   run's `ArtifactCatalog` (the `WindowsXMLEventLogApplication`/`PowerShell`/`Security`/`Sysmon`/
