@@ -1,8 +1,8 @@
 //! Shared [`EventLogIterator`] over an in-memory, already-parsed record set.
 //!
-//! Both the `.evt` and `.evtx` readers parse eagerly into a `Vec<EventRecord>`
-//! at mount time (see `evt::reader`/`evtx::reader`), so querying is just a
-//! filtered walk over that vector — implemented once here instead of twice.
+//! The legacy `.evt` reader parses eagerly into a `Vec<EventRecord>` at mount
+//! time (see `evt::reader`), so querying it is a filtered walk over that
+//! vector. The `.evtx` reader streams its chunks instead (`evtx::reader`).
 
 use forensic_rs::prelude::*;
 

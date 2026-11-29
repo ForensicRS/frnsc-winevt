@@ -44,6 +44,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Nested BinXml value decoding (`VALUE_BINXML`), so `EventData`'s content is recursively decoded and populated instead of dropped.
 - `tests/real_evtx_sample.rs`: a real `.evtx` sample checked in as a regression fixture.
 
+### Changed
+
+- `.evtx` logs are streamed one 64 KiB chunk at a time instead of being read and decoded whole
+  (forensic-rs ADR-0008). `EvtxEventLogReader::open(Arc<dyn ReadAt>)` reads only the file
+  header; each `query()` reads and decodes one chunk at a time, so resident memory is one chunk
+  plus its records whatever the size of the log. `EvtxFormatFactory::mount` and
+  `EvtxParserFactory` open logs this way (through `into_read_at`); `from_bytes` stays for
+  in-memory input. Measured with `examples/evtx_memory.rs` (peak RSS reading every record):
+  16 MiB 19 MB -> 2.4 MB, 256 MiB 277 MB -> 2.4 MB, 1 GiB 1.1 GB -> 2.4 MB. Record output is
+  unchanged: a frnsc-pipeline run over a 160-log triage gives byte-identical outputs.
+- A read error partway through a `.evtx` is now an `Err` from the record iterator, after every
+  record already read; `EvtxParserFactory` emits it as one `Err` item naming the log and goes on
+  to the next log.
+- `EventLogReader::channels()` on a `.evtx` returns its channels sorted (it was first-seen
+  order). `channels()`/`event_count()` stream the log once and keep the per-channel counts.
+- `EvtxEventLogReader::header()` exposes the parsed file header.
+
 ### Fixed
 
 - Builds against forensic-rs 0.14's `EventRecord`, where `event_id`, `provider`, `channel` and

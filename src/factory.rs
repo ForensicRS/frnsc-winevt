@@ -106,12 +106,11 @@ impl FormatFactory for EvtxFormatFactory {
 
     fn mount(
         &self,
-        mut file: Box<dyn VirtualFile>,
+        file: Box<dyn VirtualFile>,
         _ctx: &MountContext<'_>,
     ) -> ForensicResult<Mounted> {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let reader = crate::evtx::reader::EvtxEventLogReader::from_bytes(bytes)?;
+        // Streamed: only the file header is read here, the chunks as they are queried.
+        let reader = crate::evtx::reader::EvtxEventLogReader::open(into_read_at(file)?)?;
         Ok(Mounted::EventLog(Arc::new(reader)))
     }
 }

@@ -4,8 +4,6 @@
 //! this answers "find every Windows XML Event Log this evidence has, and emit its records".
 //! The two are complementary, not alternatives: a pipeline registers both.
 
-use std::io::Read;
-
 use forensic_rs::prelude::*;
 
 use crate::evtx::reader::EvtxEventLogReader;
@@ -87,17 +85,14 @@ fn artifact_for_channel(channel: Option<&str>) -> Artifact {
 /// still appears (carrying `evtx.record.decode_error` — see [`EvtxEventLogReader`]) rather than
 /// vanishing.
 ///
-/// ## What is *not* reported, and why the cursor's `Err` arm is still here
+/// ## Errors within a log
 ///
-/// The record cursor's `Err` arm below is **unreachable today**.
-/// [`EvtxEventLogReader::from_bytes`] decodes the whole file eagerly and returns `Ok` as soon as
-/// the 4096-byte file header parses; `query()` then iterates an already-built `Vec<EventRecord>`,
-/// which cannot fail. So the parser never sees a mid-log read error, and the "ends that log's
-/// scan" behaviour it implements has no input that triggers it. The arm is kept as defensive
-/// structure — it goes live if the reader ever becomes streaming — and the no-resynchronization
-/// reasoning stays correct for that day.
+/// [`EvtxEventLogReader`] streams the log one chunk at a time, so a read error partway through
+/// reaches the record cursor's `Err` arm below: every record already pulled from that log is
+/// kept, the error is one `Err` item naming the log, and the scan moves to the next log (there
+/// is no resynchronization point mid-log).
 ///
-/// The consequence is a real blind spot, recorded in the workspace `FINDINGS.md` and pinned by
+/// What is still *not* reported is a blind spot, pinned by
 /// `a_log_truncated_mid_chunk_is_silently_empty`:
 ///
 /// * the reader derives `total_chunks` from the file *length*
@@ -107,7 +102,7 @@ fn artifact_for_channel(channel: Option<&str>) -> Artifact {
 /// * an unparsable chunk slot is skipped (`continue`) and a structurally corrupt record ends the
 ///   chunk scan (`break`), in both cases without so much as a `debug!`;
 /// * the header's own `chunk_count` and `last_chunk_number` — the evidence that records *were*
-///   expected — are parsed into [`EvtxFileHeader`] and then ignored, so nothing compares them
+///   expected — are parsed into the file header and then ignored, so nothing compares them
 ///   against `total_chunks`.
 ///
 /// Fixing that means changing [`EvtxEventLogReader`], whose non-test code this parser
@@ -286,11 +281,8 @@ impl ArtifactParserFactory for EvtxParserFactory {
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            // UNREACHABLE TODAY, deliberately kept — see this type's docs.
-                            // `EvtxEventLogReader` decodes eagerly in `from_bytes`, so `query()`
-                            // walks a `Vec<EventRecord>` that cannot yield `Err`. This arm goes
-                            // live only if the reader becomes streaming; the reasoning below is
-                            // what it should do when it does.
+                            // A chunk could not be read (see this type's docs): the records
+                            // already emitted stay, the error names the log.
                             if out.emit(Err(e.with_path(path.clone()))).is_stop() {
                                 return Ok(());
                             }
@@ -305,17 +297,13 @@ impl ArtifactParserFactory for EvtxParserFactory {
     }
 }
 
-/// Reads the whole log at `path` and parses it. Every failure carries the path, so an `Err`
-/// item names the log it came from.
+/// Opens the log at `path`, reading only its file header; its chunks are streamed as the
+/// records are pulled. Every failure carries the path, so an `Err` item names the log it came
+/// from.
 fn read_log(fs: &dyn FileSystem, path: &FPath) -> ForensicResult<EvtxEventLogReader> {
-    let mut file = fs
-        .open(path)
-        .map_err(|e| e.with_path(FPathBuf::from(path.as_str())))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| {
-        ForensicError::io_error_with_source(e, format!("{PARSER_ID}: reading {path}"))
-    })?;
-    EvtxEventLogReader::from_bytes(bytes).map_err(|e| e.with_path(FPathBuf::from(path.as_str())))
+    let with_path = |e: ForensicError| e.with_path(FPathBuf::from(path.as_str()));
+    let file = fs.open(path).map_err(with_path)?;
+    EvtxEventLogReader::open(into_read_at(file).map_err(with_path)?).map_err(with_path)
 }
 
 fn to_forensic_data(

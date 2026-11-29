@@ -36,7 +36,7 @@ fn count_failed_logons(reader: &dyn EventLogReader) -> ForensicResult<u32> {
 
 ## Coverage and limitations
 
-Both readers parse eagerly (the whole file is decoded into memory at mount time) and are read-only — there is no live/write path.
+The `.evtx` reader streams the log one 64 KiB chunk at a time through a positional `ReadAt` source, so its resident memory does not grow with the log (a 1 GiB log reads in about 2.4 MB). The legacy `.evt` reader still parses the whole file at mount time; legacy logs are small. Both are read-only — there is no live/write path.
 
 **`.evtx`**
 - Full BinXML decoding: elements, attributes, templates with substitution arrays (including conditional substitutions — a null-valued conditional substitution omits its attribute/text node), value-type arrays, nested templates, and nested BinXml values (`EventData`'s actual content arrives this way — decoded recursively, not dropped).

@@ -1,4 +1,7 @@
-//! [`EventLogReader`] over a parsed `.evtx` file.
+//! [`EventLogReader`] over a `.evtx` file, streamed one chunk at a time.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 use forensic_rs::prelude::*;
 
@@ -8,7 +11,6 @@ use crate::evtx::file_header::{EVTX_FILE_HEADER_BLOCK_SIZE, EvtxFileHeader};
 use crate::evtx::mapping::map_event;
 use crate::evtx::record::EvtxRecordHeader;
 use crate::evtx::xml::XmlNode;
-use crate::query_iter::RecordIter;
 
 /// Set on a record's `data` map when the *chunk* it came from failed its
 /// CRC-32 self-check (see `evtx::chunk`) — only ever inserted when `false`,
@@ -24,8 +26,14 @@ const FILE_CHECKSUM_VALID_FIELD: &str = "evtx.file.checksum_valid";
 /// evidence a record existed" rule.
 const DECODE_ERROR_FIELD: &str = "evtx.record.decode_error";
 
-/// Reads a `.evtx` file, eagerly decoding every record in every chunk into
-/// memory at construction time.
+/// Reads a `.evtx` file one 64 KiB chunk at a time (forensic-rs ADR-0008:
+/// resident memory does not grow with the log).
+///
+/// Opening reads only the 4096-byte file header. Each [`query`] streams the
+/// chunks through the [`ReadAt`] source: one chunk buffer plus that chunk's
+/// decoded records are resident at a time, whatever the size of the log. The
+/// string and template tables BinXML refers to are per chunk, so no state is
+/// carried from one chunk to the next.
 ///
 /// Chunks are located by dividing the file into fixed `EVTX_CHUNK_SIZE`
 /// slices after the file header, not by trusting the header's `chunk_count`
@@ -36,81 +44,203 @@ const DECODE_ERROR_FIELD: &str = "evtx.record.decode_error";
 /// reliable way to find the next record boundary once one record's declared
 /// size can't be trusted), but every record successfully framed before that
 /// point is kept — including one whose BinXML failed to decode, which still
-/// surfaces (see [`DECODE_ERROR_FIELD`]) rather than disappearing.
+/// surfaces (carrying `evtx.record.decode_error`) rather than disappearing. A read
+/// error on the source ends the stream with an `Err` after every record
+/// already yielded.
 ///
 /// File- and chunk-level CRC-32 mismatches (see `evtx::file_header`,
 /// `evtx::chunk`) don't fail the read either — a dirty/partially-flushed log
 /// is real evidence, not corruption to reject — but they *are* propagated
-/// onto every affected record via [`FILE_CHECKSUM_VALID_FIELD`]/
-/// [`CHUNK_CHECKSUM_VALID_FIELD`] so the anomaly reaches the caller instead
+/// onto every affected record (`evtx.file.checksum_valid`/
+/// `evtx.chunk.checksum_valid`, set to `false`) so the anomaly reaches the caller instead
 /// of being silently discarded after the check runs.
+///
+/// [`query`]: EventLogReader::query
 pub struct EvtxEventLogReader {
-    records: Vec<EventRecord>,
+    source: Arc<dyn ReadAt>,
+    header: EvtxFileHeader,
+    /// Whole chunk slots after the file header, from the file length.
+    chunk_slots: u64,
+    /// Records per channel, computed by the first `channels()`/`event_count()`
+    /// call. Bounded by the number of distinct channels, not of records.
+    channel_counts: OnceLock<BTreeMap<String, u64>>,
 }
 
 impl EvtxEventLogReader {
+    /// Opens a log over a positional source, reading only its file header.
+    /// Build the source from an opened file with
+    /// [`into_read_at`].
+    pub fn open(source: Arc<dyn ReadAt>) -> ForensicResult<Self> {
+        let size = source.size();
+        let mut buf = vec![0u8; size.min(EVTX_FILE_HEADER_BLOCK_SIZE as u64) as usize];
+        source.read_exact_at(0, &mut buf)?;
+        // A file shorter than the header block fails here, in the header's own
+        // size check, exactly as an in-memory buffer of that length would.
+        let header = EvtxFileHeader::parse(&buf)?;
+        let chunk_slots =
+            size.saturating_sub(EVTX_FILE_HEADER_BLOCK_SIZE as u64) / EVTX_CHUNK_SIZE as u64;
+        Ok(Self {
+            source,
+            header,
+            chunk_slots,
+            channel_counts: OnceLock::new(),
+        })
+    }
+
+    /// Opens a log held in memory. For tests and small inputs; evidence-sized
+    /// logs should go through [`open`](Self::open) so they are not copied
+    /// into memory first.
     pub fn from_bytes(bytes: Vec<u8>) -> ForensicResult<Self> {
-        let file_header = EvtxFileHeader::parse(&bytes)?;
-        let mut records = Vec::new();
+        Self::open(Arc::new(BytesReadAt(bytes)))
+    }
 
-        let total_chunks =
-            bytes.len().saturating_sub(EVTX_FILE_HEADER_BLOCK_SIZE) / EVTX_CHUNK_SIZE;
-        for chunk_index in 0..total_chunks {
-            let chunk_start = EVTX_FILE_HEADER_BLOCK_SIZE + chunk_index * EVTX_CHUNK_SIZE;
-            let chunk_bytes = &bytes[chunk_start..chunk_start + EVTX_CHUNK_SIZE];
-            let Ok(chunk_header) = EvtxChunkHeader::parse(chunk_bytes) else {
-                continue; // never-written / unallocated chunk slot
-            };
-            let chunk_checksum_valid =
-                chunk_header.events_checksum_valid && chunk_header.header_checksum_valid;
+    /// The parsed file header.
+    pub fn header(&self) -> &EvtxFileHeader {
+        &self.header
+    }
 
-            let ctx = ChunkContext::new(chunk_bytes);
-            let scan_limit = (chunk_header.free_space_offset as usize).min(chunk_bytes.len());
-            let mut offset = EVTX_CHUNK_HEADER_SIZE;
-            while offset + 4 <= scan_limit {
-                let Ok((record_header, _binxml, next_offset)) =
-                    EvtxRecordHeader::parse_at(chunk_bytes, offset)
-                else {
-                    break; // structural corruption — stop scanning this chunk
-                };
-                let binxml_start = offset + 24;
-                let binxml_end = offset + record_header.size as usize - 4;
+    fn stream(&self, query: EventLogQuery) -> ChunkStream<'_> {
+        ChunkStream {
+            reader: self,
+            query,
+            next_chunk: 0,
+            buf: Vec::new(),
+            pending: VecDeque::new(),
+            done: false,
+        }
+    }
 
-                let mut record = match decode_record_fragment(&ctx, binxml_start, binxml_end) {
-                    Ok(nodes) => match nodes.into_iter().find_map(|node| match node {
-                        XmlNode::Element(e) if e.name == "Event" => Some(e),
-                        _ => None,
-                    }) {
-                        Some(event) => {
-                            map_event(&event, record_header.record_id, record_header.timestamp())
-                        }
-                        None => empty_record_with_decode_error(
-                            &record_header,
-                            "BinXML fragment decoded but contained no Event root element",
-                        ),
-                    },
-                    Err(e) => empty_record_with_decode_error(&record_header, &e.to_string()),
-                };
-
-                if !file_header.checksum_valid {
-                    record.data.insert(
-                        text_owned(FILE_CHECKSUM_VALID_FIELD.to_string()),
-                        Field::from(false),
-                    );
-                }
-                if !chunk_checksum_valid {
-                    record.data.insert(
-                        text_owned(CHUNK_CHECKSUM_VALID_FIELD.to_string()),
-                        Field::from(false),
-                    );
-                }
-                records.push(record);
-
-                offset = next_offset;
+    fn channel_counts(&self) -> ForensicResult<&BTreeMap<String, u64>> {
+        if let Some(counts) = self.channel_counts.get() {
+            return Ok(counts);
+        }
+        let mut counts = BTreeMap::new();
+        let mut records = self.stream(EventLogQuery::new());
+        while let Some(record) = records.next()? {
+            if let Some(channel) = record.channel {
+                *counts.entry(channel).or_insert(0) += 1;
             }
         }
+        Ok(self.channel_counts.get_or_init(|| counts))
+    }
+}
 
-        Ok(Self { records })
+/// Records of one chunk, in physical order. See [`EvtxEventLogReader`] for
+/// what is skipped, kept and flagged.
+fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> Vec<EventRecord> {
+    let mut records = Vec::new();
+    let Ok(chunk_header) = EvtxChunkHeader::parse(chunk_bytes) else {
+        return records; // never-written / unallocated chunk slot
+    };
+    let chunk_checksum_valid =
+        chunk_header.events_checksum_valid && chunk_header.header_checksum_valid;
+
+    let ctx = ChunkContext::new(chunk_bytes);
+    let scan_limit = (chunk_header.free_space_offset as usize).min(chunk_bytes.len());
+    let mut offset = EVTX_CHUNK_HEADER_SIZE;
+    while offset + 4 <= scan_limit {
+        let Ok((record_header, _binxml, next_offset)) =
+            EvtxRecordHeader::parse_at(chunk_bytes, offset)
+        else {
+            break; // structural corruption — stop scanning this chunk
+        };
+        let binxml_start = offset + 24;
+        let binxml_end = offset + record_header.size as usize - 4;
+
+        let mut record = match decode_record_fragment(&ctx, binxml_start, binxml_end) {
+            Ok(nodes) => match nodes.into_iter().find_map(|node| match node {
+                XmlNode::Element(e) if e.name == "Event" => Some(e),
+                _ => None,
+            }) {
+                Some(event) => {
+                    map_event(&event, record_header.record_id, record_header.timestamp())
+                }
+                None => empty_record_with_decode_error(
+                    &record_header,
+                    "BinXML fragment decoded but contained no Event root element",
+                ),
+            },
+            Err(e) => empty_record_with_decode_error(&record_header, &e.to_string()),
+        };
+
+        if !file_checksum_valid {
+            record.data.insert(
+                text_owned(FILE_CHECKSUM_VALID_FIELD.to_string()),
+                Field::from(false),
+            );
+        }
+        if !chunk_checksum_valid {
+            record.data.insert(
+                text_owned(CHUNK_CHECKSUM_VALID_FIELD.to_string()),
+                Field::from(false),
+            );
+        }
+        records.push(record);
+
+        offset = next_offset;
+    }
+    records
+}
+
+/// The [`EventLogIterator`] behind [`EvtxEventLogReader::query`]: reads one
+/// chunk into a reused buffer, decodes it, and hands its matching records out
+/// before reading the next.
+struct ChunkStream<'a> {
+    reader: &'a EvtxEventLogReader,
+    query: EventLogQuery,
+    next_chunk: u64,
+    buf: Vec<u8>,
+    pending: VecDeque<EventRecord>,
+    done: bool,
+}
+
+impl EventLogIterator for ChunkStream<'_> {
+    fn next(&mut self) -> ForensicResult<Option<EventRecord>> {
+        loop {
+            while let Some(record) = self.pending.pop_front() {
+                if self.query.matches(&record) {
+                    return Ok(Some(record));
+                }
+            }
+            if self.done || self.next_chunk >= self.reader.chunk_slots {
+                self.done = true;
+                return Ok(None);
+            }
+            let offset =
+                EVTX_FILE_HEADER_BLOCK_SIZE as u64 + self.next_chunk * EVTX_CHUNK_SIZE as u64;
+            self.next_chunk += 1;
+            self.buf.resize(EVTX_CHUNK_SIZE, 0);
+            if let Err(e) = self.reader.source.read_exact_at(offset, &mut self.buf) {
+                self.done = true;
+                return Err(ForensicError::io_error_with_source(
+                    e,
+                    format!("evtx: reading chunk at offset {offset}"),
+                ));
+            }
+            self.pending
+                .extend(decode_chunk(&self.buf, self.reader.header.checksum_valid));
+        }
+    }
+}
+
+/// An in-memory [`ReadAt`], behind [`EvtxEventLogReader::from_bytes`].
+struct BytesReadAt(Vec<u8>);
+
+impl ReadAt for BytesReadAt {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        let Some(rest) = self.0.get(start..) else {
+            return Ok(0);
+        };
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        Ok(n)
+    }
+
+    fn size(&self) -> u64 {
+        self.0.len() as u64
     }
 }
 
@@ -134,26 +264,18 @@ fn empty_record_with_decode_error(header: &EvtxRecordHeader, error: &str) -> Eve
 }
 
 impl EventLogReader for EvtxEventLogReader {
+    /// Every channel the log's records name, sorted. Streams the whole log
+    /// once; the counts are kept for later calls.
     fn channels(&self) -> ForensicResult<Vec<String>> {
-        let mut channels: Vec<String> = Vec::new();
-        for channel in self.records.iter().filter_map(|r| r.channel.as_ref()) {
-            if !channels.contains(channel) {
-                channels.push(channel.clone());
-            }
-        }
-        Ok(channels)
+        Ok(self.channel_counts()?.keys().cloned().collect())
     }
 
     fn query(&self, query: &EventLogQuery) -> ForensicResult<Box<dyn EventLogIterator + '_>> {
-        Ok(Box::new(RecordIter::new(&self.records, query.clone())))
+        Ok(Box::new(self.stream(query.clone())))
     }
 
     fn event_count(&self, channel: &str) -> ForensicResult<u64> {
-        Ok(self
-            .records
-            .iter()
-            .filter(|r| r.channel.as_deref() == Some(channel))
-            .count() as u64)
+        Ok(self.channel_counts()?.get(channel).copied().unwrap_or(0))
     }
 }
 
@@ -161,6 +283,75 @@ impl EventLogReader for EvtxEventLogReader {
 mod tests {
     use super::*;
     use crate::evtx::testdata::{build_evtx_file, build_evtx_file_with_undecodable_record};
+
+    /// `build_evtx_file`'s one chunk, repeated `chunks` times.
+    fn multi_chunk_file(channel: &str, chunks: usize) -> Vec<u8> {
+        let one = build_evtx_file(channel);
+        let (header, chunk) = one.split_at(EVTX_FILE_HEADER_BLOCK_SIZE);
+        let mut out = header.to_vec();
+        for _ in 0..chunks {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    /// Serves `bytes`, but fails every read at or past `fail_from`.
+    struct FailingReadAt {
+        bytes: Vec<u8>,
+        fail_from: u64,
+    }
+
+    impl ReadAt for FailingReadAt {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= self.fail_from {
+                return Err(std::io::Error::other("device went away"));
+            }
+            BytesReadAt(self.bytes.clone()).read_at(offset, buf)
+        }
+
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+    }
+
+    #[test]
+    fn streams_every_chunk_of_a_multi_chunk_log() {
+        let reader = EvtxEventLogReader::from_bytes(multi_chunk_file("System", 5)).unwrap();
+        let mut iter = reader.query(&EventLogQuery::new()).unwrap();
+        let mut count = 0;
+        while iter.next().unwrap().is_some() {
+            count += 1;
+        }
+        assert_eq!(count, 5, "one record per chunk");
+        assert_eq!(reader.event_count("System").unwrap(), 5);
+        assert_eq!(reader.channels().unwrap(), vec!["System".to_string()]);
+        assert_eq!(reader.event_count("Security").unwrap(), 0);
+    }
+
+    #[test]
+    fn a_read_error_mid_log_keeps_earlier_records_then_is_one_err() {
+        let bytes = multi_chunk_file("System", 2);
+        let second_chunk = (EVTX_FILE_HEADER_BLOCK_SIZE + EVTX_CHUNK_SIZE) as u64;
+        let reader = EvtxEventLogReader::open(Arc::new(FailingReadAt {
+            bytes,
+            fail_from: second_chunk,
+        }))
+        .unwrap();
+        let mut iter = reader.query(&EventLogQuery::new()).unwrap();
+        assert!(iter.next().unwrap().is_some(), "the first chunk's record");
+        assert!(iter.next().is_err(), "the unreadable second chunk");
+        assert!(
+            iter.next().unwrap().is_none(),
+            "the stream ends after the error"
+        );
+    }
+
+    #[test]
+    fn a_file_shorter_than_its_header_fails_to_open() {
+        let mut bytes = build_evtx_file("System");
+        bytes.truncate(16);
+        assert!(EvtxEventLogReader::from_bytes(bytes).is_err());
+    }
 
     #[test]
     fn reads_and_queries_synthetic_evtx() {
