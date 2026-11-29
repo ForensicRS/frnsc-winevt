@@ -92,22 +92,14 @@ fn artifact_for_channel(channel: Option<&str>) -> Artifact {
 /// kept, the error is one `Err` item naming the log, and the scan moves to the next log (there
 /// is no resynchronization point mid-log).
 ///
-/// What is still *not* reported is a blind spot, pinned by
-/// `a_log_truncated_mid_chunk_is_silently_empty`:
-///
-/// * the reader derives `total_chunks` from the file *length*
-///   (`(len - 4096) / EVTX_CHUNK_SIZE`), so a `.evtx` truncated to any length in `4096..=69631`
-///   parses its header, yields `total_chunks == 0`, and produces **zero records and zero `Err`
-///   items** — output indistinguishable from a chunk slot that was allocated but never written;
-/// * an unparsable chunk slot is skipped (`continue`) and a structurally corrupt record ends the
-///   chunk scan (`break`), in both cases without so much as a `debug!`;
-/// * the header's own `chunk_count` and `last_chunk_number` — the evidence that records *were*
-///   expected — are parsed into the file header and then ignored, so nothing compares them
-///   against `total_chunks`.
-///
-/// Fixing that means changing [`EvtxEventLogReader`], whose non-test code this parser
-/// deliberately does not touch; it is a separate change. Until then, do not read "one `Err` per
-/// unreadable log" as covering truncation *within* a log.
+/// A log cut short — it ends in a partial chunk, or holds fewer whole chunks than its header
+/// declares — keeps every record that still frames (when the cut falls inside a chunk's
+/// records, its checksum fails and they carry `evtx.chunk.checksum_valid: false`) and then gives
+/// one `Err` naming the log
+/// (`a_log_truncated_mid_chunk_keeps_its_records_and_says_so`). Two things stay silent by
+/// design: a chunk slot with no valid chunk magic (routine for a pre-allocated, never-written
+/// slot) and the records after a structurally corrupt one in the same chunk (there is no
+/// resynchronization point).
 pub struct EvtxParserFactory {
     descriptor: ParserDescriptor,
 }
@@ -626,20 +618,15 @@ mod tests {
     }
 
     #[test]
-    fn a_log_truncated_mid_chunk_is_silently_empty() {
-        // REGRESSION PIN, NOT AN ENDORSEMENT. This asserts a known blind spot so that it is
-        // recorded rather than merely unknown — see this module's `EvtxParserFactory` docs and
-        // the workspace `FINDINGS.md`.
-        //
-        // `a_truncated_log_is_one_err_item_…` above uses truncate(16), which is the *only* class
-        // of truncation the reader catches: below 4096 the file header itself cannot be framed.
-        // Cut anywhere inside the first chunk instead and the header parses fine, while
-        // `total_chunks = (len - 4096) / 65536` rounds down to zero — so the log reports as
-        // empty, with no error, even though its own header says records were written.
+    fn a_log_truncated_mid_chunk_keeps_its_records_and_says_so() {
+        // Cut inside the first chunk: the header parses, the file holds no whole chunk, and the
+        // header's own chunk_count (file[42..44], written as 1 by build_evtx_file) says one was
+        // written. The record framed before the cut is real evidence and must still arrive,
+        // followed by one Err naming the log. A never-written chunk slot, by contrast, is genuinely empty and silent.
         let full = build_evtx_file("System");
         assert_eq!(full.len(), 69632, "one header block plus one 64 KiB chunk");
         let mut truncated = full.clone();
-        truncated.truncate(40000); // header intact, chunk cut in half
+        truncated.truncate(40000); // header intact, chunk cut in half, after the record
         let vfs = InMemoryVirtualFileSystem::new()
             .with_file(format!("{LOGS}/System.evtx"), truncated)
             .with_file(format!("{LOGS}/Security.evtx"), build_evtx_file("Security"));
@@ -647,48 +634,42 @@ mod tests {
 
         let errors: Vec<&ForensicError> = items.iter().filter_map(|i| i.as_ref().err()).collect();
         let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
-
-        // The blind spot itself: no record, and nothing says so.
+        assert_eq!(errors.len(), 1, "one Err for the truncated log: {errors:?}");
+        let message = errors[0].to_string();
+        assert!(message.contains("truncated"), "{message}");
         assert!(
-            errors.is_empty(),
-            "PINNED CURRENT BEHAVIOUR: mid-chunk truncation raises no error. This pin fires on \
-             the header's own chunk_count (file[42..44], written as 1 by build_evtx_file) versus \
-             total_chunks computed from the file length — not on last_chunk_number, which is 0 \
-             for a single-chunk log either way and would not trip. If this now fails, the reader \
-             learned to compare chunk_count against the file length — that is the desired fix; \
-             update this test and the FINDINGS.md entry rather than restoring the silence. \
-             Got: {errors:?}"
-        );
-        assert_eq!(
-            records.len(),
-            1,
-            "PINNED CURRENT BEHAVIOUR: the truncated log contributes no records at all, so only \
-             the intact Security.evtx is represented"
-        );
-        assert_eq!(
-            field(records[0], ARTIFACT_PATH),
-            Some(format!("{LOGS}/Security.evtx").as_str()),
-            "the one surviving record must be the intact log's"
+            message.contains("System.evtx"),
+            "the Err names the log: {message}"
         );
 
-        // And the point of the pin: that output is indistinguishable from a chunk slot that was
-        // allocated but never written — a valid header, full file length, and a zeroed chunk
-        // area, which is what "genuinely empty" means on disk. This is deliberately NOT a second
-        // short file: truncating to 4096 bytes gives total_chunks == 0 and skips the chunk loop
-        // entirely, while a full-length zeroed chunk gives total_chunks == 1 and exercises
-        // `EvtxChunkHeader::parse` failing on the zeroed magic, taking the `continue` path at
-        // reader.rs — the actual code path a never-written chunk slot takes.
+        let system: Vec<&&ForensicData> = records
+            .iter()
+            .filter(|d| field(d, ARTIFACT_PATH) == Some(format!("{LOGS}/System.evtx").as_str()))
+            .collect();
+        assert_eq!(system.len(), 1, "the record before the cut survives");
+        assert_eq!(records.len(), 2, "plus the intact Security.evtx record");
+
+        // A file cut right after its header: no record to recover, still one Err.
+        let mut header_only = full.clone();
+        header_only.truncate(4096);
+        let vfs =
+            InMemoryVirtualFileSystem::new().with_file(format!("{LOGS}/System.evtx"), header_only);
+        let items = run(&sources(vfs, true));
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].is_err(),
+            "header-only log with chunk_count 1: {items:?}"
+        );
+
+        // A never-written chunk slot: full length, zeroed chunk area. Empty, and no error.
         let mut never_written = full;
-        never_written[4096..].fill(0); // zero the chunk area, keep the 4096-byte file header
-        let empty_vfs = InMemoryVirtualFileSystem::new()
-            .with_file(format!("{LOGS}/System.evtx"), never_written)
-            .with_file(format!("{LOGS}/Security.evtx"), build_evtx_file("Security"));
-        let empty_items = run(&sources(empty_vfs, true));
-        assert_eq!(
-            empty_items.len(),
-            items.len(),
-            "a log truncated mid-chunk and a log with a never-written chunk slot are \
-             indistinguishable"
+        never_written[4096..].fill(0);
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{LOGS}/System.evtx"), never_written);
+        let items = run(&sources(vfs, true));
+        assert!(
+            items.is_empty(),
+            "a never-written slot is not truncation: {items:?}"
         );
     }
 

@@ -61,6 +61,8 @@ pub struct EvtxEventLogReader {
     header: EvtxFileHeader,
     /// Whole chunk slots after the file header, from the file length.
     chunk_slots: u64,
+    /// Bytes of a final, partial chunk slot (the file was cut mid-chunk).
+    partial_chunk: usize,
     /// Records per channel, computed by the first `channels()`/`event_count()`
     /// call. Bounded by the number of distinct channels, not of records.
     channel_counts: OnceLock<BTreeMap<String, u64>>,
@@ -77,12 +79,14 @@ impl EvtxEventLogReader {
         // A file shorter than the header block fails here, in the header's own
         // size check, exactly as an in-memory buffer of that length would.
         let header = EvtxFileHeader::parse(&buf)?;
-        let chunk_slots =
-            size.saturating_sub(EVTX_FILE_HEADER_BLOCK_SIZE as u64) / EVTX_CHUNK_SIZE as u64;
+        let body = size.saturating_sub(EVTX_FILE_HEADER_BLOCK_SIZE as u64);
+        let chunk_slots = body / EVTX_CHUNK_SIZE as u64;
+        let partial_chunk = (body % EVTX_CHUNK_SIZE as u64) as usize;
         Ok(Self {
             source,
             header,
             chunk_slots,
+            partial_chunk,
             channel_counts: OnceLock::new(),
         })
     }
@@ -99,13 +103,30 @@ impl EvtxEventLogReader {
         &self.header
     }
 
-    fn stream(&self, query: EventLogQuery) -> ChunkStream<'_> {
+    /// Why the file is shorter than it should be, if it is: it ends in a partial
+    /// chunk, or holds fewer whole chunks than its header declares. A header that
+    /// declares *fewer* chunks than the file holds is not flagged: a dirty, live
+    /// log routinely under-reports.
+    pub fn truncation(&self) -> Option<String> {
+        let declared = u64::from(self.header.chunk_count);
+        if self.partial_chunk == 0 && self.chunk_slots >= declared {
+            return None;
+        }
+        Some(format!(
+            "log truncated: the header declares {declared} chunk(s), the file holds {} whole \
+             chunk(s) and {} trailing byte(s)",
+            self.chunk_slots, self.partial_chunk
+        ))
+    }
+
+    fn stream(&self, query: EventLogQuery, report_truncation: bool) -> ChunkStream<'_> {
         ChunkStream {
             reader: self,
             query,
             next_chunk: 0,
             buf: Vec::new(),
             pending: VecDeque::new(),
+            report_truncation,
             done: false,
         }
     }
@@ -115,7 +136,8 @@ impl EvtxEventLogReader {
             return Ok(counts);
         }
         let mut counts = BTreeMap::new();
-        let mut records = self.stream(EventLogQuery::new());
+        // A summary, not the record stream: truncation is reported by `query()`.
+        let mut records = self.stream(EventLogQuery::new(), false);
         while let Some(record) = records.next()? {
             if let Some(channel) = record.channel {
                 *counts.entry(channel).or_insert(0) += 1;
@@ -184,13 +206,17 @@ fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> Vec<EventRecor
 
 /// The [`EventLogIterator`] behind [`EvtxEventLogReader::query`]: reads one
 /// chunk into a reused buffer, decodes it, and hands its matching records out
-/// before reading the next.
+/// before reading the next. A final partial chunk is zero-filled and decoded
+/// too: the records it frames are real evidence (when the cut falls inside the
+/// chunk's records, its CRC fails and they carry `evtx.chunk.checksum_valid:
+/// false`). Then, if the log is truncated, one `Err` says so, after every record.
 struct ChunkStream<'a> {
     reader: &'a EvtxEventLogReader,
     query: EventLogQuery,
     next_chunk: u64,
     buf: Vec<u8>,
     pending: VecDeque<EventRecord>,
+    report_truncation: bool,
     done: bool,
 }
 
@@ -202,15 +228,36 @@ impl EventLogIterator for ChunkStream<'_> {
                     return Ok(Some(record));
                 }
             }
-            if self.done || self.next_chunk >= self.reader.chunk_slots {
-                self.done = true;
+            if self.done {
                 return Ok(None);
+            }
+            let partial = self.next_chunk == self.reader.chunk_slots;
+            if self.next_chunk > self.reader.chunk_slots
+                || (partial && self.reader.partial_chunk == 0)
+            {
+                self.done = true;
+                return match self.reader.truncation() {
+                    Some(why) if self.report_truncation => {
+                        Err(ForensicError::invalid_format("evtx", why))
+                    }
+                    _ => Ok(None),
+                };
             }
             let offset =
                 EVTX_FILE_HEADER_BLOCK_SIZE as u64 + self.next_chunk * EVTX_CHUNK_SIZE as u64;
             self.next_chunk += 1;
+            let len = if partial {
+                self.reader.partial_chunk
+            } else {
+                EVTX_CHUNK_SIZE
+            };
+            self.buf.clear();
             self.buf.resize(EVTX_CHUNK_SIZE, 0);
-            if let Err(e) = self.reader.source.read_exact_at(offset, &mut self.buf) {
+            if let Err(e) = self
+                .reader
+                .source
+                .read_exact_at(offset, &mut self.buf[..len])
+            {
                 self.done = true;
                 return Err(ForensicError::io_error_with_source(
                     e,
@@ -271,7 +318,7 @@ impl EventLogReader for EvtxEventLogReader {
     }
 
     fn query(&self, query: &EventLogQuery) -> ForensicResult<Box<dyn EventLogIterator + '_>> {
-        Ok(Box::new(self.stream(query.clone())))
+        Ok(Box::new(self.stream(query.clone(), true)))
     }
 
     fn event_count(&self, channel: &str) -> ForensicResult<u64> {
@@ -344,6 +391,50 @@ mod tests {
             iter.next().unwrap().is_none(),
             "the stream ends after the error"
         );
+    }
+
+    fn drain(reader: &EvtxEventLogReader) -> (usize, Vec<String>) {
+        let mut iter = reader.query(&EventLogQuery::new()).unwrap();
+        let (mut records, mut errors) = (0, Vec::new());
+        loop {
+            match iter.next() {
+                Ok(Some(_)) => records += 1,
+                Ok(None) => return (records, errors),
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+    }
+
+    #[test]
+    fn fewer_chunks_than_the_header_declares_is_reported_after_the_records() {
+        let mut bytes = multi_chunk_file("System", 2);
+        bytes[42..44].copy_from_slice(&3u16.to_le_bytes()); // header claims three chunks
+        let reader = EvtxEventLogReader::from_bytes(bytes).unwrap();
+        let (records, errors) = drain(&reader);
+        assert_eq!(records, 2);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("declares 3 chunk(s)"), "{errors:?}");
+        // The counts are a summary: they do not fail on truncation.
+        assert_eq!(reader.event_count("System").unwrap(), 2);
+    }
+
+    #[test]
+    fn more_chunks_than_the_header_declares_is_not_truncation() {
+        // build_evtx_file writes chunk_count 1; a live log routinely under-reports.
+        let reader = EvtxEventLogReader::from_bytes(multi_chunk_file("System", 3)).unwrap();
+        assert_eq!(reader.truncation(), None);
+        assert_eq!(drain(&reader), (3, Vec::new()));
+    }
+
+    #[test]
+    fn a_partial_final_chunk_is_decoded_then_reported() {
+        let mut bytes = multi_chunk_file("System", 2);
+        bytes.truncate(EVTX_FILE_HEADER_BLOCK_SIZE + EVTX_CHUNK_SIZE + 30000);
+        let reader = EvtxEventLogReader::from_bytes(bytes).unwrap();
+        let (records, errors) = drain(&reader);
+        assert_eq!(records, 2, "the partial chunk's record still frames");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("30000 trailing byte(s)"), "{errors:?}");
     }
 
     #[test]

@@ -63,6 +63,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `.evtx` cut short no longer reads as a silently empty or shorter log. When the file ends in a
+  partial chunk, or holds fewer whole chunks than its header's `chunk_count`, the record stream
+  yields every record that still frames (the partial chunk is decoded too), then one `Err`
+  ("log truncated: the header declares N chunk(s), the file holds M whole chunk(s) and K trailing
+  byte(s)"); `EvtxParserFactory` emits it as one `Err` item naming the log. A header that declares
+  fewer chunks than the file holds is not flagged (live logs under-report).
+  `EvtxEventLogReader::truncation()` reports the same without reading the records.
+
 - Builds against forensic-rs 0.14's `EventRecord`, where `event_id`, `provider`, `channel` and
   `computer` are `Option`s and `level` is `severity: Option<u8>`. A record that does not state a
   header field (its `System` element lacks it or it is blank, or its BinXML did not decode) now
