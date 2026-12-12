@@ -36,6 +36,24 @@ A magic/signature mismatch is a hard `ForensicError` (this isn't the claimed for
 
 **What a cut-short `.evtx` gives.** `EvtxEventLogReader::truncation()` compares the file length with the header: a log that ends in a partial chunk, or holds fewer whole chunks than the header's `chunk_count`, is truncated. The stream decodes every whole chunk, then the partial one zero-filled (records that still frame are evidence; when the cut falls inside the records, the chunk CRC fails and they carry `evtx.chunk.checksum_valid: false`), then yields one `Err` (`invalid_format`, "log truncated: …"); `EvtxParserFactory` emits it as one `Err` item naming the log. A header declaring *fewer* chunks than the file holds is not truncation (dirty live logs under-report). `channels()`/`event_count()` are summaries and do not fail on truncation. Still silent by design: a slot without chunk magic (pre-allocated, never written) and the records after a structurally corrupt record in the same chunk. A chunk read error is an `Err` after the records already read. Tests: `parser::tests::a_log_truncated_mid_chunk_keeps_its_records_and_says_so` and the `evtx::reader` truncation tests. Do not write a doc claim about failure granularity that no test can exercise.
 
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz targets: `evtx_reader` (a hostile `.evtx` opened and streamed to the
+end) and `evt_reader` (the legacy format). A timeout or an out-of-memory report is a finding,
+like a crash. The BinXML decoder's budgets (`MAX_NESTING`, `MAX_RECORD_TOKENS`,
+`MAX_RECORD_TEXT_BYTES` in `binxml/tokens.rs`) are what keep a record's decode bounded: never
+add a recursion or expansion path that doesn't go through `ChunkContext::enter` and
+`charge_token`.
+
+```bash
+mkdir -p fuzz/corpus/evtx_reader
+cp "artifacts/C/Windows/System32/winevt/Logs/Microsoft-Windows-Dhcp-Client%4Admin.evtx" fuzz/corpus/evtx_reader/
+cargo +nightly fuzz run evtx_reader fuzz/corpus/evtx_reader -- -timeout=10 -rss_limit_mb=2048 \
+  -malloc_limit_mb=1024 -max_len=1048576
+```
+
+Never seed it with a case log: crash inputs carry the seed's bytes.
+
 ## Testing
 
 Every parser module builds its own hand-crafted byte fixtures in a `#[cfg(test)] mod tests` block. When adding a fixture that spans multiple layers (e.g. a full chunk containing a record's BinXML), build it as one growing `Vec<u8>` from offset 0 rather than assembling sub-buffers separately and splicing them in at a nonzero offset — BinXML name/template-table offsets are chunk-absolute, and a sub-buffer built starting at its own offset 0 silently breaks the "is this the definition or a reference" position check (`reader.position() == name_offset`) once spliced in elsewhere. This exact bug hit `evtx::reader`'s first fixture draft; see its `tests` module for the corrected pattern (also watch for reusing the wrong header-size constant across layers — a distinct bug that hit `evt::reader`'s first draft, confusing the *file* header's size with the *record* header's size).

@@ -1,0 +1,32 @@
+[package]
+name = "frnsc-winevt-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not part of the parent package's build: `cargo +nightly fuzz run <target>` from the repo root.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+forensic-rs = "0.14"
+
+[dependencies.frnsc-winevt]
+path = ".."
+
+[[bin]]
+name = "evtx_reader"
+path = "fuzz_targets/evtx_reader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "evt_reader"
+path = "fuzz_targets/evt_reader.rs"
+test = false
+doc = false
+bench = false

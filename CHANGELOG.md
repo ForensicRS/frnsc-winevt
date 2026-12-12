@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- cargo-fuzz targets `evtx_reader` and `evt_reader` (`fuzz/`): a hostile log opened and streamed
+  to the end. See `AGENTS.md` for how to run them.
 - `EvtFormatFactory` and `EvtxFormatFactory` report their `version()` (the crate version), so a run
   manifest names the exact event-log factories that mounted its evidence (forensic-rs ADR-0004).
 - `parser::EvtxParserFactory` (re-exported as `frnsc_winevt::EvtxParserFactory`) — an
