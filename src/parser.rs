@@ -12,10 +12,13 @@ use crate::evtx::reader::EvtxEventLogReader;
 /// namespace.
 pub const PARSER_ID: &str = "windows.evtx";
 
-/// The ForensicArtifacts definitions this parser reads, in the order it reads them.
+/// The ForensicArtifacts definitions this parser reads: the named logs, sorted, then
+/// [`CATCH_ALL`].
 ///
 /// The catalog is the source of truth for *where* these logs live; there is deliberately no
-/// local glob list here to drift from it. Sorted, so a run's output order is deterministic.
+/// local glob list here to drift from it. A file two definitions name is attributed to the first
+/// (`artifact.definition`), so a named log keeps its own definition and the catch-all gets only
+/// the rest.
 pub const DEFINITIONS: &[&str] = &[
     "WindowsXMLEventLogApplication",
     "WindowsXMLEventLogPowerShell",
@@ -23,7 +26,13 @@ pub const DEFINITIONS: &[&str] = &[
     "WindowsXMLEventLogSysmon",
     "WindowsXMLEventLogSystem",
     "WindowsXMLEventLogTerminalServices",
+    CATCH_ALL,
 ];
+
+/// Every event log in `System32\winevt\Logs` (and the legacy `config\*.evt`): Defender,
+/// TaskScheduler, the RDP channels, WMI-Activity, WinRM, BITS and the other channels no named
+/// definition covers. Without it those logs were never read, and nothing said so.
+pub const CATCH_ALL: &str = "WindowsEventLogs";
 
 /// Channel carried by the log `WindowsXMLEventLogSysmon` names.
 const SYSMON_CHANNEL: &str = "Microsoft-Windows-Sysmon/Operational";
@@ -128,8 +137,8 @@ impl Default for EvtxParserFactory {
                 PARSER_ID,
                 "Windows XML Event Log",
                 "Emits one record per event of every Windows XML Event Log (.evtx) the artifact \
-                 catalog locates: Application, Security, System, PowerShell, Sysmon and \
-                 TerminalServices",
+                 catalog locates: Application, Security, System, PowerShell, Sysmon, \
+                 TerminalServices and every other channel's log",
                 env!("CARGO_PKG_VERSION"),
             )
             .with_artifacts(artifacts)
@@ -232,6 +241,19 @@ impl ArtifactParserFactory for EvtxParserFactory {
                 if cancellation.is_cancelled() {
                     return Ok(());
                 }
+                // The catch-all names the legacy `.evt` logs too, which this parser does not
+                // read: say so per file instead of failing on its header.
+                if definition == CATCH_ALL && is_legacy_evt(path.as_path()) {
+                    let e = ForensicError::unsupported(
+                        "legacy .evt event log",
+                        "a Windows XP/2003 event log; windows.evtx reads only .evtx",
+                    )
+                    .with_path(path.clone());
+                    if out.emit(Err(e)).is_stop() {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 // A plain local: the reader, and the borrowed record cursor below, live and
                 // die inside this frame. This is exactly why the run is `Push`.
                 let reader = match read_log(fs.as_ref(), path.as_path()) {
@@ -287,6 +309,14 @@ impl ArtifactParserFactory for EvtxParserFactory {
             Ok(())
         }))
     }
+}
+
+/// A `.evt` file name, any case.
+fn is_legacy_evt(path: &FPath) -> bool {
+    path.as_str()
+        .rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".evt"))
 }
 
 /// Opens the log at `path`, reading only its file header; its chunks are streamed as the
@@ -402,6 +432,14 @@ mod tests {
                 &[Cow::Borrowed(
                     r"%%environ_systemroot%%\System32\winevt\Logs\Microsoft-Windows-TerminalServices-LocalSessionManager%4Operational.evtx",
                 )],
+            ),
+            // As ForensicArtifacts writes it.
+            definition(
+                CATCH_ALL,
+                &[
+                    Cow::Borrowed(r"%%environ_systemroot%%\System32\config\*.evt"),
+                    Cow::Borrowed(r"%%environ_systemroot%%\System32\winevt\Logs\*.evtx"),
+                ],
             ),
         ];
         Arc::new(SliceCatalog::new(defs).unwrap())
@@ -549,7 +587,9 @@ mod tests {
             .with_file(
                 format!("{COPIED}/Microsoft-Windows-DhcpNap%4Admin.evtx"),
                 build_evtx_file("Microsoft-Windows-DhcpNap/Admin"),
-            );
+            )
+            // Not an event log at all: the catch-all's `*.evtx` must not pick it up.
+            .with_file(format!("{COPIED}/notes.txt"), b"not a log".to_vec());
         let items = run(&sources(vfs, true));
 
         assert!(
@@ -575,6 +615,11 @@ mod tests {
             got,
             vec![
                 (
+                    Some(format!("{COPIED}/Microsoft-Windows-DhcpNap%4Admin.evtx").as_str()),
+                    Some(CATCH_ALL),
+                    Some("file_name")
+                ),
+                (
                     Some(format!("{COPIED}/Security.evtx").as_str()),
                     Some("WindowsXMLEventLogSecurity"),
                     Some("file_name")
@@ -585,8 +630,64 @@ mod tests {
                     Some("file_name")
                 ),
             ],
-            "only the logs a definition names, each flagged as found by name"
+            "every log, a named one under its own definition, each flagged as found by name"
         );
+    }
+
+    /// Defender, TaskScheduler, the RDP channels and the rest have no named definition: the
+    /// catch-all reads them, and a named log stays under its own definition.
+    #[test]
+    fn a_log_no_named_definition_covers_is_read_through_the_catch_all() {
+        const DEFENDER: &str = "Microsoft-Windows-Windows Defender/Operational";
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{LOGS}/Security.evtx"), build_evtx_file("Security"))
+            .with_file(
+                format!("{LOGS}/Microsoft-Windows-Windows Defender%4Operational.evtx"),
+                build_evtx_file(DEFENDER),
+            );
+        let items = run(&sources(vfs, true));
+        assert!(
+            items.iter().all(|i| i.is_ok()),
+            "unexpected error items: {:?}",
+            items
+                .iter()
+                .filter_map(|i| i.as_ref().err())
+                .collect::<Vec<_>>()
+        );
+        let records: Vec<&ForensicData> = items.iter().filter_map(|i| i.as_ref().ok()).collect();
+        assert_eq!(records.len(), 2);
+        let defender = records[0];
+        assert_eq!(field(defender, "event.channel"), Some(DEFENDER));
+        assert_eq!(field(defender, ARTIFACT_DEFINITION), Some(CATCH_ALL));
+        assert_eq!(field(defender, ARTIFACT_LOCATED_BY), Some("location"));
+        assert_eq!(
+            defender.artifact(),
+            &Artifact::from(WindowsEvents::Other(DEFENDER.to_string()))
+        );
+        assert_eq!(
+            field(records[1], ARTIFACT_DEFINITION),
+            Some("WindowsXMLEventLogSecurity")
+        );
+    }
+
+    #[test]
+    fn a_legacy_evt_log_is_one_unsupported_item_not_a_failed_parse() {
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{LOGS}/Security.evtx"), build_evtx_file("Security"))
+            .with_file(
+                "Windows/System32/config/SecEvent.Evt",
+                b"\x30\0\0\0LfLe".to_vec(),
+            );
+        let items = run(&sources(vfs, true));
+        let errors: Vec<&ForensicError> = items.iter().filter_map(|i| i.as_ref().err()).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].is_unsupported(), "{}", errors[0]);
+        assert!(
+            errors[0].to_string().contains("SecEvent.Evt"),
+            "{}",
+            errors[0]
+        );
+        assert_eq!(items.iter().filter(|i| i.is_ok()).count(), 1);
     }
 
     #[test]

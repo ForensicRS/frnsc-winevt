@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `EvtxParserFactory` reads every event log, not only the six named ones: after the
+  `WindowsXMLEventLog*` definitions it declares the catch-all `WindowsEventLogs` (`CATCH_ALL`),
+  so Defender, TaskScheduler, the RDP channels (RemoteConnectionManager 1149), WMI-Activity,
+  WinRM, BITS and every other channel's `.evtx` is parsed. A log a named definition covers keeps
+  that definition in `artifact.definition`; the others carry `WindowsEventLogs` and are
+  `WindowsEvents::Other(<channel>)`. A legacy `.evt` the catch-all names is one `Unsupported`
+  item. Before, those logs were never opened and nothing said so (8 of 160 logs read on a
+  Windows 10 triage).
 - cargo-fuzz targets `evtx_reader` and `evt_reader` (`fuzz/`): a hostile log opened and streamed
   to the end. See `AGENTS.md` for how to run them.
 - `EvtFormatFactory` and `EvtxFormatFactory` report their `version()` (the crate version), so a run
