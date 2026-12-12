@@ -110,28 +110,40 @@ pub(crate) fn push_event_binxml(b: &mut Vec<u8>, channel: &str) {
 /// A complete, checksum-valid one-chunk, one-record `.evtx` file whose single record is on
 /// `channel`.
 pub(crate) fn build_evtx_file(channel: &str) -> Vec<u8> {
+    build_evtx_file_with_records(channel, 1).0
+}
+
+/// A complete, checksum-valid one-chunk `.evtx` file holding `records` records on `channel`
+/// (record ids `1..=records`), and each record's offset in the chunk.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_evtx_file_with_records(channel: &str, records: u64) -> (Vec<u8>, Vec<usize>) {
     let mut chunk = vec![0u8; EVTX_CHUNK_HEADER_SIZE];
     chunk[0..8].copy_from_slice(&EVTX_CHUNK_MAGIC);
     chunk[24..32].copy_from_slice(&1u64.to_le_bytes()); // first_event_record_id
-    chunk[32..40].copy_from_slice(&1u64.to_le_bytes()); // last_event_record_id
+    chunk[32..40].copy_from_slice(&records.to_le_bytes()); // last_event_record_id
     chunk[40..44].copy_from_slice(&128u32.to_le_bytes());
 
-    let record_offset = EVTX_CHUNK_HEADER_SIZE;
-    chunk.extend_from_slice(&EVTX_RECORD_MAGIC);
-    let size_field_pos = chunk.len();
-    chunk.extend_from_slice(&0u32.to_le_bytes()); // size, patched below
-    chunk.extend_from_slice(&1u64.to_le_bytes()); // record_id
-    chunk.extend_from_slice(&RECORD_FILETIME.to_le_bytes());
-    push_event_binxml(&mut chunk, channel);
-    let record_total_size = chunk.len() - record_offset + 4;
-    chunk[size_field_pos..size_field_pos + 4]
-        .copy_from_slice(&(record_total_size as u32).to_le_bytes());
-    chunk.extend_from_slice(&(record_total_size as u32).to_le_bytes()); // trailing size copy
+    let mut offsets = Vec::new();
+    for record_id in 1..=records {
+        let record_offset = chunk.len();
+        offsets.push(record_offset);
+        chunk.extend_from_slice(&EVTX_RECORD_MAGIC);
+        let size_field_pos = chunk.len();
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // size, patched below
+        chunk.extend_from_slice(&record_id.to_le_bytes());
+        chunk.extend_from_slice(&RECORD_FILETIME.to_le_bytes());
+        push_event_binxml(&mut chunk, channel);
+        let record_total_size = chunk.len() - record_offset + 4;
+        chunk[size_field_pos..size_field_pos + 4]
+            .copy_from_slice(&(record_total_size as u32).to_le_bytes());
+        chunk.extend_from_slice(&(record_total_size as u32).to_le_bytes()); // trailing size copy
+    }
+    let free_space_offset = chunk.len() as u32;
+    let last_record_offset = *offsets.last().unwrap_or(&EVTX_CHUNK_HEADER_SIZE);
 
     chunk.resize(EVTX_CHUNK_SIZE, 0);
 
-    let free_space_offset = (record_offset + record_total_size) as u32;
-    chunk[44..48].copy_from_slice(&(record_offset as u32).to_le_bytes());
+    chunk[44..48].copy_from_slice(&(last_record_offset as u32).to_le_bytes());
     chunk[48..52].copy_from_slice(&free_space_offset.to_le_bytes());
     let events_checksum = crc32(&chunk[EVTX_CHUNK_HEADER_SIZE..free_space_offset as usize]);
     chunk[52..56].copy_from_slice(&events_checksum.to_le_bytes());
@@ -154,7 +166,7 @@ pub(crate) fn build_evtx_file(channel: &str) -> Vec<u8> {
     file[124..128].copy_from_slice(&file_checksum.to_le_bytes());
 
     file.extend_from_slice(&chunk);
-    file
+    (file, offsets)
 }
 
 /// A one-chunk `.evtx` whose single record frames correctly at the header level but whose BinXML

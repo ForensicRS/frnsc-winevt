@@ -29,6 +29,10 @@ pub const DEFINITIONS: &[&str] = &[
     CATCH_ALL,
 ];
 
+/// The most `Err` items one log gives before the rest of it is left unread. A log has at most a
+/// few skipped records per chunk; this only bounds a stream that would never end.
+const MAX_ERRORS_PER_LOG: usize = 4096;
+
 /// Every event log in `System32\winevt\Logs` (and the legacy `config\*.evt`): Defender,
 /// TaskScheduler, the RDP channels, WMI-Activity, WinRM, BITS and the other channels no named
 /// definition covers. Without it those logs were never read, and nothing said so.
@@ -96,19 +100,19 @@ fn artifact_for_channel(channel: Option<&str>) -> Artifact {
 ///
 /// ## Errors within a log
 ///
-/// [`EvtxEventLogReader`] streams the log one chunk at a time, so a read error partway through
-/// reaches the record cursor's `Err` arm below: every record already pulled from that log is
-/// kept, the error is one `Err` item naming the log, and the scan moves to the next log (there
-/// is no resynchronization point mid-log).
+/// [`EvtxEventLogReader`] streams the log one chunk at a time. A structurally corrupt record is
+/// skipped to the next offset where a whole record frames, and that skip is one `Err` item
+/// naming the log, the chunk and the bytes skipped; the records after it are still read. A read
+/// error partway through is one `Err` item, every record already pulled is kept, and the scan
+/// moves to the next log.
 ///
 /// A log cut short — it ends in a partial chunk, or holds fewer whole chunks than its header
 /// declares — keeps every record that still frames (when the cut falls inside a chunk's
 /// records, its checksum fails and they carry `evtx.chunk.checksum_valid: false`) and then gives
 /// one `Err` naming the log
-/// (`a_log_truncated_mid_chunk_keeps_its_records_and_says_so`). Two things stay silent by
+/// (`a_log_truncated_mid_chunk_keeps_its_records_and_says_so`). One thing stays silent by
 /// design: a chunk slot with no valid chunk magic (routine for a pre-allocated, never-written
-/// slot) and the records after a structurally corrupt one in the same chunk (there is no
-/// resynchronization point).
+/// slot).
 pub struct EvtxParserFactory {
     descriptor: ParserDescriptor,
 }
@@ -274,6 +278,7 @@ impl ArtifactParserFactory for EvtxParserFactory {
                         continue;
                     }
                 };
+                let mut errors_in_log = 0usize;
                 loop {
                     if cancellation.is_cancelled() {
                         return Ok(());
@@ -295,13 +300,29 @@ impl ArtifactParserFactory for EvtxParserFactory {
                         }
                         Ok(None) => break,
                         Err(e) => {
-                            // A chunk could not be read (see this type's docs): the records
-                            // already emitted stay, the error names the log.
+                            // A skipped corrupt record, a chunk that could not be read or a
+                            // truncated tail (see this type's docs): the records already emitted
+                            // stay, the error names the log. The stream goes on after a skipped
+                            // record and ends itself after the others, so keep pulling; the cap
+                            // only guards against a stream that never ends.
                             if out.emit(Err(e.with_path(path.clone()))).is_stop() {
                                 return Ok(());
                             }
-                            // No resynchronization is possible mid-log; the next log goes on.
-                            break;
+                            errors_in_log += 1;
+                            if errors_in_log >= MAX_ERRORS_PER_LOG {
+                                let e = ForensicError::other(
+                                    "evtx",
+                                    format!(
+                                        "{MAX_ERRORS_PER_LOG} errors in this log: the rest of \
+                                         it was not read"
+                                    ),
+                                )
+                                .with_path(path.clone());
+                                if out.emit(Err(e)).is_stop() {
+                                    return Ok(());
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -688,6 +709,25 @@ mod tests {
             errors[0]
         );
         assert_eq!(items.iter().filter(|i| i.is_ok()).count(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_record_is_one_err_item_and_the_records_after_it_are_still_read() {
+        let (mut log, offsets) = crate::evtx::testdata::build_evtx_file_with_records("System", 3);
+        log[crate::evtx::file_header::EVTX_FILE_HEADER_BLOCK_SIZE + offsets[0]] = 0;
+        let vfs = InMemoryVirtualFileSystem::new()
+            .with_file(format!("{LOGS}/System.evtx"), log)
+            .with_file(format!("{LOGS}/Security.evtx"), build_evtx_file("Security"));
+        let items = run(&sources(vfs, true));
+        let errors: Vec<&ForensicError> = items.iter().filter_map(|i| i.as_ref().err()).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].to_string().contains("System.evtx"),
+            "{}",
+            errors[0]
+        );
+        // Records 2 and 3 of System, and Security's one.
+        assert_eq!(items.iter().filter(|i| i.is_ok()).count(), 3);
     }
 
     #[test]

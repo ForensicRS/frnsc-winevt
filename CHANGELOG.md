@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A structurally corrupt EVTX record (bad signature, size or trailing size copy) no longer drops
+  the rest of its chunk without a word: the scan resumes at the next offset that frames a whole
+  record, and each skip is one `Err` naming the chunk, the offset and the bytes skipped. The
+  stream goes on after it, and `EvtxParserFactory` keeps reading the log (at most
+  `MAX_ERRORS_PER_LOG` errors per log). Before, one bad header silently lost every record after
+  it in the chunk (66 records with no error, in the review's test).
 - Hostile `.evtx` files no longer crash or exhaust the reader (found by the 0.14 review and the
   new `evtx_reader` fuzz target):
   - a template whose body instantiates itself, or a nested BinXML value that contains itself,

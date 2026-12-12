@@ -9,7 +9,7 @@ use crate::evtx::binxml::{ChunkContext, decode_record_fragment};
 use crate::evtx::chunk::{EVTX_CHUNK_HEADER_SIZE, EVTX_CHUNK_SIZE, EvtxChunkHeader};
 use crate::evtx::file_header::{EVTX_FILE_HEADER_BLOCK_SIZE, EvtxFileHeader};
 use crate::evtx::mapping::map_event;
-use crate::evtx::record::EvtxRecordHeader;
+use crate::evtx::record::{EVTX_RECORD_MAGIC, EvtxRecordHeader};
 use crate::evtx::xml::XmlNode;
 
 /// Set on a record's `data` map when the *chunk* it came from failed its
@@ -40,13 +40,15 @@ const DECODE_ERROR_FIELD: &str = "evtx.record.decode_error";
 /// — a chunk slot that was pre-allocated but never written (no valid
 /// `ElfChnk\0` magic) is silently skipped rather than treated as a hard
 /// error, since that's routine for a live or recently-created event log
-/// file. A structurally corrupt record stops that chunk's scan (there is no
-/// reliable way to find the next record boundary once one record's declared
-/// size can't be trusted), but every record successfully framed before that
-/// point is kept — including one whose BinXML failed to decode, which still
-/// surfaces (carrying `evtx.record.decode_error`) rather than disappearing. A read
-/// error on the source ends the stream with an `Err` after every record
-/// already yielded.
+/// file. A structurally corrupt record (bad signature, size or trailing size
+/// copy) can't say where the next one starts, so the scan looks for the next
+/// offset that frames a whole record (signature, size and matching trailing
+/// copy) and goes on from there. Each such skip is one `Err` from the stream,
+/// after that chunk's records, naming the chunk, the offset and the bytes
+/// skipped; the stream then goes on with the next chunk, so the `Err` is not
+/// the end of the log. A record whose BinXML fails to decode is not skipped:
+/// it surfaces carrying `evtx.record.decode_error`. A read error on the source
+/// ends the stream with an `Err` after every record already yielded.
 ///
 /// File- and chunk-level CRC-32 mismatches (see `evtx::file_header`,
 /// `evtx::chunk`) don't fail the read either — a dirty/partially-flushed log
@@ -119,14 +121,17 @@ impl EvtxEventLogReader {
         ))
     }
 
-    fn stream(&self, query: EventLogQuery, report_truncation: bool) -> ChunkStream<'_> {
+    /// `report_problems`: whether truncation and skipped corrupt records come out as `Err`s
+    /// (a record query) or are left out (a summary, like the channel counts).
+    fn stream(&self, query: EventLogQuery, report_problems: bool) -> ChunkStream<'_> {
         ChunkStream {
             reader: self,
             query,
             next_chunk: 0,
             buf: Vec::new(),
             pending: VecDeque::new(),
-            report_truncation,
+            problems: VecDeque::new(),
+            report_problems,
             done: false,
         }
     }
@@ -147,12 +152,23 @@ impl EvtxEventLogReader {
     }
 }
 
-/// Records of one chunk, in physical order. See [`EvtxEventLogReader`] for
-/// what is skipped, kept and flagged.
-fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> Vec<EventRecord> {
+/// The first offset in `from..limit` where a whole record frames: its signature, a size that fits
+/// and a trailing size copy that matches. Where a scan resumes after a corrupt record.
+fn next_record_at(chunk_bytes: &[u8], from: usize, limit: usize) -> Option<usize> {
+    let window = chunk_bytes.get(..limit)?;
+    (from..limit.saturating_sub(3)).find(|&at| {
+        window.get(at..at + 4) == Some(&EVTX_RECORD_MAGIC[..])
+            && EvtxRecordHeader::parse_at(window, at).is_ok()
+    })
+}
+
+/// Records of one chunk, in physical order, and a line for each corrupt record the scan skipped.
+/// See [`EvtxEventLogReader`] for what is skipped, kept and flagged.
+fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> (Vec<EventRecord>, Vec<String>) {
     let mut records = Vec::new();
+    let mut problems = Vec::new();
     let Ok(chunk_header) = EvtxChunkHeader::parse(chunk_bytes) else {
-        return records; // never-written / unallocated chunk slot
+        return (records, problems); // never-written / unallocated chunk slot
     };
     let chunk_checksum_valid =
         chunk_header.events_checksum_valid && chunk_header.header_checksum_valid;
@@ -161,11 +177,29 @@ fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> Vec<EventRecor
     let scan_limit = (chunk_header.free_space_offset as usize).min(chunk_bytes.len());
     let mut offset = EVTX_CHUNK_HEADER_SIZE;
     while offset + 4 <= scan_limit {
-        let Ok((record_header, _binxml, next_offset)) =
-            EvtxRecordHeader::parse_at(chunk_bytes, offset)
-        else {
-            break; // structural corruption — stop scanning this chunk
-        };
+        let (record_header, _binxml, next_offset) =
+            match EvtxRecordHeader::parse_at(chunk_bytes, offset) {
+                Ok(parsed) => parsed,
+                Err(e) => match next_record_at(chunk_bytes, offset + 1, scan_limit) {
+                    Some(next) => {
+                        problems.push(format!(
+                            "corrupt record at chunk offset {offset} ({e}): skipped {} byte(s) \
+                             to the next record, at offset {next}",
+                            next - offset
+                        ));
+                        offset = next;
+                        continue;
+                    }
+                    None => {
+                        problems.push(format!(
+                            "corrupt record at chunk offset {offset} ({e}): no whole record \
+                             after it, {} byte(s) up to the chunk's free-space offset not read",
+                            scan_limit - offset
+                        ));
+                        break;
+                    }
+                },
+            };
         let binxml_start = offset + 24;
         let binxml_end = offset + record_header.size as usize - 4;
 
@@ -201,7 +235,7 @@ fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> Vec<EventRecor
 
         offset = next_offset;
     }
-    records
+    (records, problems)
 }
 
 /// The [`EventLogIterator`] behind [`EvtxEventLogReader::query`]: reads one
@@ -209,14 +243,18 @@ fn decode_chunk(chunk_bytes: &[u8], file_checksum_valid: bool) -> Vec<EventRecor
 /// before reading the next. A final partial chunk is zero-filled and decoded
 /// too: the records it frames are real evidence (when the cut falls inside the
 /// chunk's records, its CRC fails and they carry `evtx.chunk.checksum_valid:
-/// false`). Then, if the log is truncated, one `Err` says so, after every record.
+/// false`). A chunk's skipped corrupt records are one `Err` each, after its
+/// records; the stream goes on after them. Then, if the log is truncated, one
+/// `Err` says so, after every record.
 struct ChunkStream<'a> {
     reader: &'a EvtxEventLogReader,
     query: EventLogQuery,
     next_chunk: u64,
     buf: Vec<u8>,
     pending: VecDeque<EventRecord>,
-    report_truncation: bool,
+    /// The current chunk's skipped corrupt records, handed out after its records.
+    problems: VecDeque<String>,
+    report_problems: bool,
     done: bool,
 }
 
@@ -228,6 +266,9 @@ impl EventLogIterator for ChunkStream<'_> {
                     return Ok(Some(record));
                 }
             }
+            if let Some(problem) = self.problems.pop_front() {
+                return Err(ForensicError::invalid_format("evtx", problem));
+            }
             if self.done {
                 return Ok(None);
             }
@@ -237,7 +278,7 @@ impl EventLogIterator for ChunkStream<'_> {
             {
                 self.done = true;
                 return match self.reader.truncation() {
-                    Some(why) if self.report_truncation => {
+                    Some(why) if self.report_problems => {
                         Err(ForensicError::invalid_format("evtx", why))
                     }
                     _ => Ok(None),
@@ -264,8 +305,16 @@ impl EventLogIterator for ChunkStream<'_> {
                     format!("evtx: reading chunk at offset {offset}"),
                 ));
             }
-            self.pending
-                .extend(decode_chunk(&self.buf, self.reader.header.checksum_valid));
+            let chunk = self.next_chunk - 1;
+            let (records, problems) = decode_chunk(&self.buf, self.reader.header.checksum_valid);
+            self.pending.extend(records);
+            if self.report_problems {
+                self.problems.extend(
+                    problems
+                        .into_iter()
+                        .map(|p| format!("chunk {chunk} (file offset {offset}): {p}")),
+                );
+            }
         }
     }
 }
@@ -329,7 +378,85 @@ impl EventLogReader for EvtxEventLogReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evtx::testdata::{build_evtx_file, build_evtx_file_with_undecodable_record};
+    use crate::evtx::testdata::{
+        build_evtx_file, build_evtx_file_with_records, build_evtx_file_with_undecodable_record,
+    };
+
+    /// Every item of a query: the records' ids, and the errors' text, in order.
+    fn items(reader: &EvtxEventLogReader) -> Vec<Result<u64, String>> {
+        let mut records = reader.query(&EventLogQuery::new()).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            match records.next() {
+                Ok(Some(record)) => out.push(Ok(record.record_id)),
+                Ok(None) => return out,
+                Err(e) => out.push(Err(e.to_string())),
+            }
+        }
+        panic!("the stream did not end: {out:?}");
+    }
+
+    /// The review's case: one bad record header used to drop the rest of its chunk, with no
+    /// error. The scan now goes on at the next whole record and says what it skipped.
+    #[test]
+    fn a_corrupt_record_is_skipped_to_the_next_one_and_reported() {
+        let (mut file, offsets) = build_evtx_file_with_records("System", 4);
+        let at = EVTX_FILE_HEADER_BLOCK_SIZE + offsets[1];
+        file[at] = b'X'; // record 2's signature
+        let items = items(&EvtxEventLogReader::from_bytes(file).unwrap());
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items[..3], [Ok(1), Ok(3), Ok(4)]);
+        let error = items[3].as_ref().unwrap_err();
+        assert!(error.contains("chunk 0"), "{error}");
+        assert!(
+            error.contains(&format!("chunk offset {}", offsets[1])),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("at offset {}", offsets[2])),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_corrupt_last_record_says_nothing_after_it_was_read() {
+        let (mut file, offsets) = build_evtx_file_with_records("System", 3);
+        let at = EVTX_FILE_HEADER_BLOCK_SIZE + offsets[2] + 4;
+        file[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes()); // record 3's size
+        let items = items(&EvtxEventLogReader::from_bytes(file).unwrap());
+        assert_eq!(items[..2], [Ok(1), Ok(2)]);
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert!(
+            items[2]
+                .as_ref()
+                .unwrap_err()
+                .contains("no whole record after it")
+        );
+    }
+
+    #[test]
+    fn a_skip_is_reported_and_the_next_chunk_is_still_read() {
+        let (one, offsets) = build_evtx_file_with_records("System", 2);
+        let (header, chunk) = one.split_at(EVTX_FILE_HEADER_BLOCK_SIZE);
+        let mut file = header.to_vec();
+        let mut bad = chunk.to_vec();
+        bad[offsets[0]] = 0;
+        file.extend_from_slice(&bad);
+        file.extend_from_slice(chunk);
+        let items = items(&EvtxEventLogReader::from_bytes(file).unwrap());
+        assert_eq!(items.len(), 4, "{items:?}");
+        assert_eq!(items[0], Ok(2));
+        assert!(items[1].is_err());
+        assert_eq!(items[2..], [Ok(1), Ok(2)]);
+    }
+
+    #[test]
+    fn a_summary_counts_without_failing_on_a_skipped_record() {
+        let (mut file, offsets) = build_evtx_file_with_records("System", 3);
+        file[EVTX_FILE_HEADER_BLOCK_SIZE + offsets[1]] = 0;
+        let reader = EvtxEventLogReader::from_bytes(file).unwrap();
+        assert_eq!(reader.event_count("System").unwrap(), 2);
+    }
 
     /// `build_evtx_file`'s one chunk, repeated `chunks` times.
     fn multi_chunk_file(channel: &str, chunks: usize) -> Vec<u8> {
