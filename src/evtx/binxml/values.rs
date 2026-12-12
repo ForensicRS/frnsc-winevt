@@ -334,7 +334,18 @@ pub fn read_value(
         }
         _ => {
             while reader.position() < end {
+                let before = reader.position();
                 items.push(read_scalar(reader, value_type, None)?);
+                // An element type that takes no bytes (null) would never reach `end`, pushing
+                // forever.
+                if reader.position() == before {
+                    return Err(ForensicError::invalid_format(
+                        "binxml_value",
+                        format!(
+                            "array of value type 0x{value_type:02x}, whose elements take no bytes"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -348,6 +359,14 @@ pub fn read_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_array_of_null_elements_is_an_error_not_an_endless_loop() {
+        // Null elements take no bytes: the array loop used to push forever, without bound.
+        let bytes = [0u8; 8];
+        let mut r = ByteReader::new(&bytes);
+        assert!(read_value(&mut r, ARRAY_FLAG | VALUE_NULL, Some(8)).is_err());
+    }
 
     #[test]
     fn reads_wstring_with_explicit_size() {

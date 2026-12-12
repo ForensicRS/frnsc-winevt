@@ -63,6 +63,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hostile `.evtx` files no longer crash or exhaust the reader (found by the 0.14 review and the
+  new `evtx_reader` fuzz target):
+  - a template whose body instantiates itself, or a nested BinXML value that contains itself,
+    recursed until the stack overflowed and aborted the process. Elements, template bodies and
+    nested values now nest at most 64 levels (`MAX_NESTING`);
+  - a template instantiating another twice per level expanded exponentially; each record now
+    decodes at most 100,000 tokens (`MAX_RECORD_TOKENS`) and 16 MiB of text
+    (`MAX_RECORD_TEXT_BYTES`). Past a limit, the record is an error and the next records still
+    decode;
+  - an array of null-typed elements pushed elements forever without consuming bytes;
+  - a declared substitution count reserved up to 16 GiB before reading it.
+
 - A `.evtx` cut short no longer reads as a silently empty or shorter log. When the file ends in a
   partial chunk, or holds fewer whole chunks than its header's `chunk_count`, the record stream
   yields every record that still frames (the partial chunk is decoded too), then one `Err`

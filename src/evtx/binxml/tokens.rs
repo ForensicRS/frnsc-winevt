@@ -16,7 +16,7 @@
 //! implemented; the field is read (to keep the cursor aligned) and ignored.
 //! This is a known, documented simplification — see the crate README.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use forensic_rs::ensure_format;
@@ -45,6 +45,17 @@ pub const TOK_FRAGMENT_HEADER: u8 = 0x0F;
 const HAS_ATTRIBUTES_FLAG: u8 = 0x40;
 const TOKEN_TYPE_MASK: u8 = 0x0F;
 
+/// How deep elements, template bodies and nested BinXML values may nest. Real records nest a
+/// handful of levels; a template or nested value that contains itself would otherwise recurse
+/// until the stack overflows.
+pub const MAX_NESTING: usize = 64;
+/// Tokens one record may decode, template expansions included. A template instantiated twice per
+/// level grows exponentially with depth, so depth alone does not bound the work.
+pub const MAX_RECORD_TOKENS: usize = 100_000;
+/// Text bytes one record may produce: a long substitution value referenced by many expansions
+/// would otherwise be copied out without bound.
+pub const MAX_RECORD_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Per-chunk decode state shared across every record in the chunk: the raw
 /// chunk bytes (name/template offsets are chunk-absolute) plus caches so a
 /// name or template definition that's physically written once (by the first
@@ -57,6 +68,12 @@ pub struct ChunkContext<'a> {
     /// use's own substitution values) rather than cached as a parsed tree —
     /// templates are small, and this avoids a separate placeholder-tree IR.
     templates: RefCell<BTreeMap<u32, (usize, usize)>>,
+    /// Current nesting depth, see [`MAX_NESTING`].
+    depth: Cell<usize>,
+    /// Tokens and text bytes decoded for the current record, see [`MAX_RECORD_TOKENS`] and
+    /// [`MAX_RECORD_TEXT_BYTES`]. Reset at the start of every record.
+    tokens: Cell<usize>,
+    text_bytes: Cell<usize>,
 }
 
 impl<'a> ChunkContext<'a> {
@@ -65,7 +82,62 @@ impl<'a> ChunkContext<'a> {
             chunk,
             names: RefCell::new(BTreeMap::new()),
             templates: RefCell::new(BTreeMap::new()),
+            depth: Cell::new(0),
+            tokens: Cell::new(0),
+            text_bytes: Cell::new(0),
         }
+    }
+
+    /// One level deeper, until the guard drops; an error past [`MAX_NESTING`].
+    fn enter(&self) -> ForensicResult<DepthGuard<'_>> {
+        let depth = self.depth.get() + 1;
+        if depth > MAX_NESTING {
+            return Err(ForensicError::invalid_format(
+                "binxml_nesting",
+                format!(
+                    "BinXML nests deeper than {MAX_NESTING} levels (a template or nested value that \
+                     contains itself?)"
+                ),
+            ));
+        }
+        self.depth.set(depth);
+        Ok(DepthGuard(&self.depth))
+    }
+
+    /// Charges one token to the current record; an error past [`MAX_RECORD_TOKENS`].
+    fn charge_token(&self) -> ForensicResult<()> {
+        let tokens = self.tokens.get() + 1;
+        if tokens > MAX_RECORD_TOKENS {
+            return Err(ForensicError::invalid_format(
+                "binxml_budget",
+                format!("record decodes more than {MAX_RECORD_TOKENS} BinXML tokens"),
+            ));
+        }
+        self.tokens.set(tokens);
+        Ok(())
+    }
+
+    /// Charges `text` to the current record and hands it back; an error past
+    /// [`MAX_RECORD_TEXT_BYTES`].
+    fn charge_text(&self, text: String) -> ForensicResult<String> {
+        let bytes = self.text_bytes.get().saturating_add(text.len());
+        if bytes > MAX_RECORD_TEXT_BYTES {
+            return Err(ForensicError::invalid_format(
+                "binxml_budget",
+                format!("record produces more than {MAX_RECORD_TEXT_BYTES} bytes of text"),
+            ));
+        }
+        self.text_bytes.set(bytes);
+        Ok(text)
+    }
+}
+
+/// Undoes one [`ChunkContext::enter`] when dropped, on the error path too.
+struct DepthGuard<'c>(&'c Cell<usize>);
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
     }
 }
 
@@ -77,6 +149,9 @@ pub fn decode_record_fragment(
     start: usize,
     end: usize,
 ) -> ForensicResult<Vec<XmlNode>> {
+    ctx.depth.set(0);
+    ctx.tokens.set(0);
+    ctx.text_bytes.set(0);
     let mut reader = ByteReader::new(ctx.chunk);
     reader.seek_to(start)?;
     decode_fragment(ctx, &mut reader, end, None, false)
@@ -92,6 +167,7 @@ fn decode_fragment(
     substitutions: Option<&[BinXmlValue]>,
     in_template: bool,
 ) -> ForensicResult<Vec<XmlNode>> {
+    let _depth = ctx.enter()?;
     let mut nodes = Vec::new();
     while reader.position() < end {
         let token = reader.read_u8()?;
@@ -121,6 +197,7 @@ fn decode_node(
     substitutions: Option<&[BinXmlValue]>,
     in_template: bool,
 ) -> ForensicResult<Vec<XmlNode>> {
+    ctx.charge_token()?;
     Ok(match token & TOKEN_TYPE_MASK {
         TOK_OPEN_START_ELEMENT => vec![XmlNode::Element(decode_element(
             ctx,
@@ -148,13 +225,15 @@ fn decode_node(
                     nested.seek_to(start)?;
                     decode_fragment(ctx, &mut nested, end, substitutions, false)?
                 }
-                Some(value) => vec![XmlNode::Text(value.to_display_string())],
+                Some(value) => vec![XmlNode::Text(ctx.charge_text(value.to_display_string())?)],
                 None => vec![],
             }
         }
         TOK_CDATA => {
             let char_count = reader.read_u16_le()? as usize;
-            vec![XmlNode::Text(reader.read_utf16le_string(char_count * 2)?)]
+            vec![XmlNode::Text(
+                ctx.charge_text(reader.read_utf16le_string(char_count * 2)?)?,
+            )]
         }
         TOK_ENTITY_REF => {
             let name = resolve_name(ctx, reader)?;
@@ -198,6 +277,7 @@ fn decode_element(
     substitutions: Option<&[BinXmlValue]>,
     in_template: bool,
 ) -> ForensicResult<XmlElement> {
+    let _depth = ctx.enter()?;
     let has_attributes = token & HAS_ATTRIBUTES_FLAG != 0;
     if in_template {
         let _dependency_identifier = reader.read_u16_le()?;
@@ -218,8 +298,9 @@ fn decode_element(
             );
             let attr_name = resolve_name(ctx, reader)?;
             let value_token = reader.read_u8()?;
+            ctx.charge_token()?;
             if let Some(value) = decode_value_bearing_token(reader, value_token, substitutions)? {
-                attributes.push((attr_name, value.to_display_string()));
+                attributes.push((attr_name, ctx.charge_text(value.to_display_string())?));
             }
         }
     }
@@ -383,7 +464,9 @@ fn read_template_instance(
         size: u16,
         value_type: u8,
     }
-    let mut descriptors = Vec::with_capacity(num_substitutions as usize);
+    // Each descriptor takes 4 bytes: never reserve more than the chunk could hold.
+    let mut descriptors =
+        Vec::with_capacity((num_substitutions as usize).min(reader.remaining() / 4));
     for _ in 0..num_substitutions {
         let size = reader.read_u16_le()?;
         let value_type = reader.read_u8()?;
@@ -667,5 +750,111 @@ mod tests {
         let event_data = event.child("EventData").unwrap();
         let data = event_data.child("Data").unwrap();
         assert_eq!(data.text(), "hello");
+    }
+
+    // --- Hostile structure: every record decode ends, within its budgets ----------------------
+
+    /// Writes a template definition (header + `body`) at the current position; returns its
+    /// chunk-absolute offset.
+    fn push_template_def(chunk: &mut Vec<u8>, body: &[u8]) -> u32 {
+        let offset = chunk.len() as u32;
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // next_template_offset
+        chunk.extend_from_slice(&[0u8; 16]); // guid
+        chunk.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(body);
+        offset
+    }
+
+    /// A TemplateInstance token referencing `definition`, with `substitutions` declared.
+    fn template_ref(definition: u32, substitutions: u32) -> Vec<u8> {
+        let mut token = vec![TOK_TEMPLATE_INSTANCE, 0x01];
+        token.extend_from_slice(&1u32.to_le_bytes()); // template_id
+        token.extend_from_slice(&definition.to_le_bytes());
+        token.extend_from_slice(&substitutions.to_le_bytes());
+        token
+    }
+
+    fn decode_record(chunk: &[u8], record: &[u8]) -> ForensicResult<Vec<XmlNode>> {
+        let mut chunk = chunk.to_vec();
+        let start = chunk.len();
+        chunk.extend_from_slice(record);
+        let ctx = ChunkContext::new(&chunk);
+        decode_record_fragment(&ctx, start, chunk.len())
+    }
+
+    fn error_text(result: ForensicResult<Vec<XmlNode>>) -> String {
+        format!(
+            "{:?}",
+            result.expect_err("a hostile record must be an error")
+        )
+    }
+
+    #[test]
+    fn a_template_that_instantiates_itself_is_an_error_not_a_stack_overflow() {
+        let mut chunk = Vec::new();
+        let definition = chunk.len() as u32;
+        let mut body = template_ref(definition, 0);
+        body.push(TOK_EOF);
+        push_template_def(&mut chunk, &body);
+        let mut record = template_ref(definition, 0);
+        record.push(TOK_EOF);
+        let error = error_text(decode_record(&chunk, &record));
+        assert!(error.contains("nests deeper"), "{error}");
+    }
+
+    #[test]
+    fn a_template_doubling_per_level_runs_out_of_budget() {
+        // T0 is one text node; Tk instantiates T(k-1) twice. T29 expands to 2^29 text nodes in
+        // only 30 levels, well inside the nesting limit.
+        let mut chunk = Vec::new();
+        let mut body = vec![TOK_VALUE, values::VALUE_WSTRING];
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&utf16le("x"));
+        body.push(TOK_EOF);
+        let mut previous = push_template_def(&mut chunk, &body);
+        for _ in 1..30 {
+            let mut body = template_ref(previous, 0);
+            body.extend(template_ref(previous, 0));
+            body.push(TOK_EOF);
+            previous = push_template_def(&mut chunk, &body);
+        }
+        let mut record = template_ref(previous, 0);
+        record.push(TOK_EOF);
+        let error = error_text(decode_record(&chunk, &record));
+        assert!(error.contains("BinXML tokens"), "{error}");
+    }
+
+    #[test]
+    fn deep_element_nesting_is_an_error() {
+        let mut chunk = Vec::new();
+        let name = push_name_def(&mut chunk, "E");
+        let mut record = Vec::new();
+        for _ in 0..(MAX_NESTING + 8) {
+            record.push(TOK_OPEN_START_ELEMENT);
+            record.extend_from_slice(&0u32.to_le_bytes()); // data_size
+            record.extend_from_slice(&name.to_le_bytes());
+            record.push(TOK_CLOSE_START_ELEMENT);
+        }
+        let error = error_text(decode_record(&chunk, &record));
+        assert!(error.contains("nests deeper"), "{error}");
+    }
+
+    #[test]
+    fn budgets_reset_between_records() {
+        // The same context decodes many records: each one starts from zero.
+        let mut chunk = Vec::new();
+        let mut body = vec![TOK_VALUE, values::VALUE_WSTRING];
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&utf16le("x"));
+        body.push(TOK_EOF);
+        let definition = push_template_def(&mut chunk, &body);
+        let start = chunk.len();
+        chunk.extend(template_ref(definition, 0));
+        chunk.push(TOK_EOF);
+        let end = chunk.len();
+        let ctx = ChunkContext::new(&chunk);
+        for _ in 0..(MAX_RECORD_TOKENS + 10) / 2 {
+            decode_record_fragment(&ctx, start, end).unwrap();
+        }
     }
 }
